@@ -216,12 +216,12 @@ class CfsFirmwareToolTest(unittest.TestCase):
         transport = {"open_port": Mock(return_value=41), "build": Mock(return_value=b"\xf7\x01\x03\xff\x14\x06"),
                      "collect": Mock(return_value=[{"raw": packet} for packet in frames]), "crc8": crc8}
         with patch.object(firmware, "check_bus"), patch.object(firmware.runpy, "run_path", return_value=transport), \
-                patch.object(firmware.os, "close") as close, patch.object(firmware, "run_backend") as backend:
+                patch.object(firmware, "os") as firmware_os, patch.object(firmware, "run_backend") as backend:
             result = self.cli("verify", image, *self.hardware())
         transport["open_port"].assert_called_once_with(str(self.device.resolve()))
         transport["build"].assert_called_once_with(1, 0x14, status=0xFF)
         transport["collect"].assert_called_once_with(41, b"\xf7\x01\x03\xff\x14\x06")
-        close.assert_called_once_with(41)
+        firmware_os.close.assert_called_once_with(41)
         backend.assert_not_called()
         return result
 
