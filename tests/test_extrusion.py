@@ -57,13 +57,29 @@ class ProfileTests(unittest.TestCase):
         speeds = {"a": 2, "b": 3, "unknown": None}
         cfg = SimpleNamespace(Tn_extrude_velocity=(31, 42), Tn_extrude_percent=(1, 2))
         box = FixtureBox(boxcfg=cfg, host_guard=lambda: lambda: None, gcode=SimpleNamespace(respond_info=messages.append),
+                              toolhead=SimpleNamespace(extruder=SimpleNamespace(filament_area=2.5)),
                               get_material_max_extrusion_speed=lambda t: calls.append(t) or speeds[t])
         action = Extrusion(box)
-        self.assertEqual(action.get_flush_velocity("a", "b"), ([180], [1]))
-        self.assertEqual(messages, ["num: 0, velocity: 180.000000, percent 1.000000"])
+        self.assertEqual(action.get_flush_velocity("a", "b"), ([72], [1]))
+        self.assertEqual(messages, ["num: 0, velocity: 72.000000, percent 1.000000"])
+        box.toolhead.extruder.filament_area = None
         self.assertEqual(action.get_flush_velocity("unknown", "b"), ((31, 42), (1, 2)))
+        self.assertEqual(action.get_flush_velocity("a", "b", withdrawal=True), ([180], [1]))
+        box.toolhead.extruder.filament_area = 2.5
         self.assertIsNone(action.cmd_get_flush_velocity_test({"LAST": "a", "NEXT": "b"}))
-        self.assertEqual(calls, ["a", "b", "unknown", "b", "a", "b"])
+        self.assertEqual(calls, ["a", "b", "unknown", "b", "a", "b", "a", "b"])
+
+    def test_material_feedrate_rejects_invalid_flow_and_active_area(self):
+        extruder = SimpleNamespace(filament_area=2.5)
+        action = Extrusion(FixtureBox(toolhead=SimpleNamespace(extruder=extruder)))
+        for invalid in (0, -1, True, float("inf"), float("nan"), None):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "finite and positive"):
+                    action.material_flow_to_feedrate(invalid)
+                extruder.filament_area = invalid
+                with self.assertRaisesRegex(ValueError, "finite and positive"):
+                    action.material_flow_to_feedrate(14)
+                extruder.filament_area = 2.5
 
     def test_temperature_profile(self):
         messages = []

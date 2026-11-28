@@ -105,6 +105,11 @@ class Runout:
         call = self._calls(addresses, unknown_source=not addresses)
         if getattr(box.boxcfg, "has_extrude_pos", 1) == 0:
             box.motion._positions("safe_pos_y")
+        flow = call(box.get_material_max_extrusion_speed, box.last_cmd)
+        if flow is None:
+            velocity = box.boxcfg.Tn_extrude_velocity[0]
+        else:
+            velocity = call(box.extrusion.material_flow_to_feedrate, flow)
         run = lambda command: call(box.gcode.run_script_from_command, command)
         if call(box.toolhead.get_position)[2] < 25 and call(box.get_filament_sensor_detect):
             run("M400")
@@ -112,8 +117,6 @@ class Runout:
             if box.move_z:
                 call(box.record_tn_move_z, box.move_z)
         temperature = call(box.get_material_target_temp, box.last_cmd)
-        speed = call(box.get_material_max_extrusion_speed, box.last_cmd)
-        velocity = box.boxcfg.Tn_extrude_velocity[0] if speed is None else speed * 60
         trial = getattr(box, "print_trial", None)
         if (trial is not None and trial.owns_dispatch()
                 and type(velocity) in (int, float) and math.isfinite(velocity)):

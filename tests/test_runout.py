@@ -1,5 +1,6 @@
 """Synthetic runout sequences, deferred ownership and refill error tails."""
 
+from math import pi
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from cfs.box import Box
+from cfs.extrusion import Extrusion
 from cfs.firmware import DeviceVersions
 from cfs.lifecycle import Lifecycle, LifecycleStopped
 from cfs.operations import OperationContext
@@ -35,11 +37,13 @@ class RunoutTests(unittest.TestCase):
             native=SimpleNamespace(is_connected=True), print_stats=SimpleNamespace(state="printing"),
             boxcfg=SimpleNamespace(Tn_extrude_velocity=[120, 90]),
             store=SimpleNamespace(material_name_lookup=lambda: lambda kind: "name"),
-            toolhead=SimpleNamespace(get_position=self.get_position),
+            toolhead=SimpleNamespace(get_position=self.get_position,
+                                     extruder=SimpleNamespace(filament_area=pi * (1.75 / 2) ** 2)),
             gcode=SimpleNamespace(run_script_from_command=self.script,
                                   respond_info=self.action("info")),
             _reactor=SimpleNamespace(monotonic=lambda: 10, pause=self.action("pause")))
         box.operations = OperationContext(box)
+        box.extrusion = Extrusion(box)
         lifecycle = SimpleNamespace(_generation=1, box=box, check=self.check,
                                     passive=None, online=lambda address: address in (1, 2),
                                     port_exists=lambda path: True, serial_port="synthetic-port",
@@ -210,7 +214,9 @@ class RunoutTests(unittest.TestCase):
         self.runout.extrusion_all_materials()
         self.assertEqual(self.calls("z_down"), [((), {"distance": 25, "absolute": True, "wait": True})])
         self.assertEqual(self.calls("record_tn_move_z"), [((25,), {})])
-        self.assertEqual(self.calls("extrude")[0][0], (80, 210))
+        length, velocity = self.calls("extrude")[0][0]
+        self.assertEqual(length, 80)
+        self.assertAlmostEqual(velocity, 87.3078544961)
 
     def test_drain_queries_connected_addresses_before_exact_false_tail(self):
         self.box.device_versions.set_family(4, "cfs0")

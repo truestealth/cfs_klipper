@@ -76,9 +76,9 @@ class ToolActionTests(unittest.TestCase):
         self.lifecycle.aggregate_state()
         self.gcode.scripts.clear()
 
-    def second_box(self):
+    def second_box(self, version=b"152"):
         self.masks[2] = (2, 0)
-        self.versions[2] = b"152"
+        self.versions[2] = version
         self.box.device_versions.set_family(2, "cfs0")
         self.lifecycle.address_table[1].online = 1
         self.lifecycle.get_connect_state()
@@ -153,6 +153,25 @@ class ToolActionTests(unittest.TestCase):
                 self.assertIn((2, 0x04, b"\x02\x00"), self.native.commands())
                 self.assertTrue(all(address in (1, 2) for address, _, _ in self.native.commands()))
                 self.assertTrue(all(address == 2 for address, cmd, _ in self.native.commands() if cmd == 0x0E))
+
+    def test_active_purge_converts_material_flow_without_changing_segments(self):
+        cases = [(version, 1.75, "349.23") for version in (b"113", b"122", b"142", b"150", b"152", b"153")]
+        cases.append((b"153", 2.85, "131.67"))
+        for version, diameter, feedrate in cases:
+            with self.subTest(version=version, diameter=diameter):
+                self.make_box()
+                self.second_box(version)
+                self.box.toolhead.extruder.filament_area = math.pi * (diameter / 2) ** 2
+                self.box.get_material_max_extrusion_speed = lambda tool: 14
+                self.box.last_cmd = "T1A"
+                self.masks[1] = (1, 1)
+                self.fixture.set_head(True)
+                self.clear_head_after_cut = True
+                self.command("T5")
+                self.assertEqual(self.box.last_cmd, "T2B")
+                self.assertEqual(self.box.device_versions.require_supported(2).version, ".".join(version.decode()))
+                self.assertEqual([script for script in self.gcode.scripts if script.startswith("G0 E")],
+                                 ["G0 E90.00 F" + feedrate, "G0 E80.00 F" + feedrate])
 
     def test_alias_of_same_source_skips_cut_unload_and_load(self):
         self.make_box()

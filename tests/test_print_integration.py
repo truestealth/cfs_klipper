@@ -188,7 +188,7 @@ class PrintIntegrationTests(unittest.TestCase):
         fixture.command('T2')
         self.assertEqual(observed['positive_e'], 240.)
         self.assertEqual(observed['clear_edges'], 1)
-        self.assertEqual(sum(line == 'G0 E80.00 F360.00' for _, line in fixture.lines), 3)
+        self.assertEqual(sum(line == 'G0 E80.00 F349.23' for _, line in fixture.lines), 3)
         self.assertFalse(any(line == 'G0 E80.00 F840.00' for _, line in fixture.lines))
         self.assertEqual(empty_observations, [(None, 'T1A', 'T1A')])
         self.assertFalse(fixture.box.is_use_ending_material)
@@ -248,7 +248,10 @@ class PrintIntegrationTests(unittest.TestCase):
         ordinary.box.print_trial = SimpleNamespace(owns_dispatch=lambda: False,
             context_guard=lambda: None)
         ordinary.runout.extrusion_all_materials()
-        self.assertEqual(ordinary.calls('extrude'), [((80, 840.), {'wait': False})] * 2)
+        self.assertEqual(len(ordinary.calls('extrude')), 2)
+        for (length, velocity), options in ordinary.calls('extrude'):
+            self.assertEqual((length, options), (80, {'wait': False}))
+            self.assertAlmostEqual(velocity, 349.2314179845)
 
     def test_passive_registration_and_arming_have_no_mechanical_effect(self):
         fixture = self.fixture()

@@ -105,7 +105,7 @@ class Fixture:
         self.event(("wait", addr))
         return self.wait_result
 
-    def get_flush_velocity(self, old, new):
+    def get_flush_velocity(self, old, new, *, withdrawal):
         self.event(("speed", old, new))
         return [611], [1]
 

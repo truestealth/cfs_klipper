@@ -83,7 +83,7 @@ class HostPrinter(Printer):
         self.objects["toolhead"] = SimpleNamespace(
             get_position=lambda: list(self.position),
             get_status=lambda eventtime: {"homed_axes": "xyz"},
-            extruder=SimpleNamespace(get_heater=lambda: self.heater),
+            extruder=SimpleNamespace(get_heater=lambda: self.heater, filament_area=math.pi * (1.75 / 2) ** 2),
             max_accel=1500, max_accel_to_decel=1000)
         move = self.objects["gcode_move"]
         move.absolute_coord = True
@@ -374,7 +374,9 @@ class HostActionTests(unittest.TestCase):
         ]}}), encoding="utf-8")
         before = self.box.store.material_database.read_bytes()
         self.assertEqual(self.box.get_flush_temp("T1A", "T1B"), (200, 220, 220))
-        self.assertEqual(self.box.get_flush_velocity("T1A", "T1B"), ([180], [1]))
+        velocity, percent = self.box.get_flush_velocity("T1A", "T1B")
+        self.assertEqual(percent, [1])
+        self.assertAlmostEqual(velocity[0], 74.8353038538)
         self.assertEqual(self.box.get_material_target_temp(None), 220)
         class RGB:
             def __getitem__(self, index):

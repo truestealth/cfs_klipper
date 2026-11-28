@@ -18,7 +18,7 @@ from test_print_integration import PrintIntegrationFixture
 class FlushVelocityCapTests(unittest.TestCase):
     def profile_box(self, velocity, percent, *, active=True, action='CHANGE', owner=True, printing=False):
         return SimpleNamespace(
-            extrusion=SimpleNamespace(get_flush_velocity=lambda *args: (velocity, percent)),
+            extrusion=SimpleNamespace(get_flush_velocity=lambda *args, **kwargs: (velocity, percent)),
             material_trial=SimpleNamespace(active=active, action=action, owns_dispatch=lambda: owner),
             print_trial=SimpleNamespace(owns_dispatch=lambda: printing))
 
@@ -71,7 +71,9 @@ class FlushVelocityCapTests(unittest.TestCase):
     def test_real_ordinary_getter_retains_material_speed_without_motion_or_writes(self):
         fixture = self.fixture(passive=False)
         before = self.configuration(fixture), list(fixture.printer.position), deepcopy(fixture.box.box_state.Tnn_map)
-        self.assertEqual(fixture.box.get_flush_velocity('T1A', 'T1C'), ([840], [1]))
+        velocity, percent = fixture.box.get_flush_velocity('T1A', 'T1C')
+        self.assertEqual(percent, [1])
+        self.assertAlmostEqual(velocity[0], 349.2314179845)
         self.assertEqual((self.configuration(fixture), fixture.printer.position,
                           fixture.box.box_state.Tnn_map), before)
         self.assertEqual((fixture.lines, fixture.native_events), ([], []))
@@ -87,7 +89,7 @@ class FlushVelocityCapTests(unittest.TestCase):
 
     def test_real_change_preflight_and_finishing_share_cap_without_changing_xyz_or_segments(self):
         results = []
-        for speed in (6, 14):
+        for speed in (15, 20):
             fixture = self.fixture(speed=speed)
             config = self.configuration(fixture)
             result = fixture.command('CFS_TEST_TOOL_CHANGE TOOL=T2 CONFIRM=1')
@@ -105,7 +107,7 @@ class FlushVelocityCapTests(unittest.TestCase):
         self.assertEqual(results[0], results[1])
 
     def test_real_print_worker_uses_same_capped_preflight_and_finishing(self):
-        fixture = self.fixture(printing=True)
+        fixture = self.fixture(printing=True, speed=20)
         config = self.configuration(fixture)
         fixture.start()
         fixture.command('BOX_START_PRINT')

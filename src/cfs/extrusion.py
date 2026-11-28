@@ -42,7 +42,18 @@ class Extrusion:
                             cfg.Tn_extrude_temp, cfg.Tn_extrude_percent)
         guard()
 
-    def get_flush_velocity(self, last_tnn, current_tnn):
+    def material_flow_to_feedrate(self, flow):
+        """Convert a material limit in mm³/s to a filament feedrate in mm/min."""
+        area = getattr(self.box.toolhead.extruder, "filament_area", None)
+        if not all(type(value) in (int, float) and math.isfinite(value) and value > 0
+                   for value in (flow, area)):
+            raise ValueError("material flow and active extruder filament area must be finite and positive")
+        feedrate = flow / area * 60
+        if not math.isfinite(feedrate) or feedrate <= 0:
+            raise ValueError("material feedrate must be finite and positive")
+        return feedrate
+
+    def get_flush_velocity(self, last_tnn, current_tnn, *, withdrawal=False):
         guard = self.box.host_guard()
         guard()
         old = self.box.get_material_max_extrusion_speed(last_tnn)
@@ -53,7 +64,9 @@ class Extrusion:
             logging.warning("failed to get flush speed from file")
             cfg = self.box.boxcfg
             return cfg.Tn_extrude_velocity, cfg.Tn_extrude_percent
-        velocities, percentages = [current * 60], [1]
+        # The negative head assist retains the verified withdrawal feedrate.
+        feedrate = current * 60 if withdrawal else self.material_flow_to_feedrate(current)
+        velocities, percentages = [feedrate], [1]
         for index, (velocity, percent) in enumerate(zip(velocities, percentages)):
             guard()
             self.box.gcode.respond_info("num: %d, velocity: %f, percent %f" %

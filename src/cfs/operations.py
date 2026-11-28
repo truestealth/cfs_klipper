@@ -703,7 +703,8 @@ class MaterialTrial:
             self._bounded_profile()
         elif not self._unknown_source:
             self._bounded_profile()
-        velocities, _ = box.get_flush_velocity(self.source, self.target)
+        velocities, _ = box.get_flush_velocity(
+            self.source, self.target, withdrawal=self.action == "UNLOAD" and not self._unknown_source)
         if not all(type(value) in (int, float) and isfinite(value) and value > 0 for value in velocities):
             raise ValueError("material-trial extrusion velocities must be finite and positive")
         if self._unknown_source:

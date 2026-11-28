@@ -288,6 +288,11 @@ stock host transport routes those replies. K1C runtime support is unverified.
 MCU firmware is separate from the printer firmware and `[box] version` setting.
 See the [protocol version requirements](protocol.md#firmware-versions).
 
+For purge speed, Box divides the material profile's flow in mm³/s by the active
+Klipper extruder's filament cross-section in mm². For 1.75 mm filament, a flow
+of 14 mm³/s gives 5.82 mm/s (`F349.23`). The `[box] Tn_extrude_velocity`
+fallback is specified in mm/min.
+
 <a id="firmware-history"></a>
 
 ### Firmware change history

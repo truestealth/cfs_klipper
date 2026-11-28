@@ -224,7 +224,7 @@ class Retraction:
             return False
         if self._idle(call, address) is False:
             return False
-        velocity, unused_percent = call(box.get_flush_velocity, box.last_cmd, box.last_cmd)
+        velocity, unused_percent = call(box.get_flush_velocity, box.last_cmd, box.last_cmd, withdrawal=True)
         unused_old, unused_new, temperature = call(box.get_flush_temp, box.last_cmd, box.last_cmd)
         if call(box.get_filament_sensor_detect):
             buffered = self._retract(call, address, slot, "BUFFER", report_error)

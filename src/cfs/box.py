@@ -284,8 +284,8 @@ class Box:
     def get_flush_len(self, source, target):
         return self.extrusion.get_flush_len(source, target)
 
-    def get_flush_velocity(self, source, target):
-        velocity, percent = self.extrusion.get_flush_velocity(source, target)
+    def get_flush_velocity(self, source, target, *, withdrawal=False):
+        velocity, percent = self.extrusion.get_flush_velocity(source, target, withdrawal=withdrawal)
         change = self.material_trial
         if ((change.active and change.action == "CHANGE" and change.owns_dispatch())
                 or self.print_trial.owns_dispatch()):
