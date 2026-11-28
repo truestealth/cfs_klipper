@@ -5,7 +5,7 @@ import logging
 import os
 
 from .errors import ErrorHandler, format_error
-from .native import FrameError, build_request
+from .native import FrameError, StaleReplyError, WirePayloadError, build_request
 from .operations import OperationCancelled
 from .protocol import EarlyStateReplyError
 
@@ -232,10 +232,19 @@ class Lifecycle:
         return self.box.send_native(build_request(address, command, data))
 
     def _poll_state(self, address):
+        versions = self.box.device_versions
+        if not (self.passive and versions.observation_only(address)):
+            return self._request(address, "GET_BOX_STATE")
+        guard = self._report_guard(operation=False)
+        device = versions.generation(address)
         try:
             return self._request(address, "GET_BOX_STATE")
-        except (EarlyStateReplyError, FrameError) as error:
-            if not (self.passive and self.box.device_versions.observation_only(address)):
+        except (EarlyStateReplyError, FrameError, StaleReplyError) as error:
+            guard()
+            if isinstance(error, StaleReplyError) and not (
+                    self.box.box_state.get_Tn_data(address, "state") == "disconnect"
+                    and versions.get(address) is None and versions.generation(address) != device
+                    and not self.online(address) and self.port_exists(self.serial_port)):
                 raise
             logging.info("CFS rejected early poll addr=%d: %s", address, error)
             return None
@@ -280,7 +289,10 @@ class Lifecycle:
             self.counters[address - 1] = 5
             # Deliberately identify first: 0A decoding needs this device's layout.
             self.box.invalidate_device(address)
-            self._request(address, "GET_VERSION_SN")
+            try:
+                self._request(address, "GET_VERSION_SN")
+            except (WirePayloadError, FrameError) as error:
+                logging.info("CFS rejected identity addr=%d: %s", address, error)
             guard()
             if self.box.device_versions.get(address) is None:
                 if self.box.box_state.get_Tn_data(address, "state") != "disconnect":
@@ -289,11 +301,14 @@ class Lifecycle:
             if self.box.device_versions.profile(address) is None:
                 if self.box.device_versions.observation_only(address):
                     if self.passive:
+                        device = self.box.device_versions.generation(address)
                         result = self._poll_state(address)
                         guard()
+                        if device != self.box.device_versions.generation(address):
+                            continue
                         frame = self.box.last_replies.get(address)
                         if result is True and frame is not None and frame.status == 0:
-                            early_polls[address] = self.box.device_versions.generation(address)
+                            early_polls[address] = device
                     else:
                         self.box.box_state.modify_Tn_data(address, "disconnect", "state")
                 self._initialized[address] = self.box.device_versions.generation(address)
@@ -381,19 +396,21 @@ class Lifecycle:
             self.check(generation)
             self.address = self.address % 4 + 1
             address = self.address
+            device = self.box.device_versions.generation(address)
             if (self.box.box_state.get_Tn_data(address, "state") == "connect"
                     and self.box.heart_process_enable[address - 1]
-                    and early_polls.get(address) != self.box.device_versions.generation(address)
+                    and early_polls.get(address) != device
                     and (self.box.device_versions.profile(address) is not None
                          or self.passive and self.box.device_versions.observation_only(address))):
                 result = self._poll_state(address)
                 self.check(generation)
-                self.counters[address - 1] = self.counters[address - 1] - 1 if result is None else 5
-                if self.counters[address - 1] <= 0:
-                    if self.box.device_versions.observation_only(address):
-                        self.disconnect(address)
-                    else:
-                        self.timeout_process(address)
+                if device == self.box.device_versions.generation(address):
+                    self.counters[address - 1] = self.counters[address - 1] - 1 if result is None else 5
+                    if self.counters[address - 1] <= 0:
+                        if self.box.device_versions.observation_only(address):
+                            self.disconnect(address)
+                        else:
+                            self.timeout_process(address)
             self.aggregate_state()
             self.check(generation)
             return self.reactor.monotonic() + 1

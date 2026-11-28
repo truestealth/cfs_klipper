@@ -36,6 +36,14 @@ class FrameError(ValueError):
     """The returned bytes cannot be attributed to the requested exchange."""
 
 
+class WirePayloadError(ValueError):
+    """An attributed reply does not have the expected data layout."""
+
+
+class StaleReplyError(ValueError):
+    """Identity or binding changed while the borrowed API was waiting."""
+
+
 @dataclass(frozen=True)
 class Request:
     address: int

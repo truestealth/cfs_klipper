@@ -29,7 +29,8 @@ from .resume import Resume
 from .errors import format_error
 from .lifecycle import Lifecycle, LifecycleStopped, MechanicalAdmissionError
 from .motion import Motion
-from .native import NativeSerial, Request, UnsupportedRequest, build_request, diagnostic_request, slot_mask
+from .native import (NativeSerial, Request, StaleReplyError, UnsupportedRequest,
+                     build_request, diagnostic_request, slot_mask)
 from .operations import MaterialTrial, OperationCancelled, OperationContext, PreloadTrial
 from .print_trial import PrintTrial
 from .protocol import DecodeContext, decode_reply, observe_early_state, validate_early_read_reply
@@ -50,10 +51,6 @@ COLOR_NAMES = {
 
 class MissingProtocolEffect(RuntimeError):
     """A decoded action needs an operation/lifecycle handler not yet bound."""
-
-
-class StaleReplyError(ValueError):
-    """Identity or binding changed while the borrowed API was waiting."""
 
 
 class Box:

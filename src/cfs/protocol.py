@@ -11,6 +11,7 @@ import re
 import struct
 
 from .firmware import parse_identity
+from .native import WirePayloadError
 
 
 STATUS_NAMES = {
@@ -55,7 +56,7 @@ class DecodeContext:
 
 def _length(data, expected, command):
     if len(data) != expected:
-        raise ValueError("command 0x%02x needs %d reply data bytes, got %d" % (
+        raise WirePayloadError("command 0x%02x needs %d reply data bytes, got %d" % (
             command, expected, len(data)))
 
 

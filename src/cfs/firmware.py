@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from typing import Optional
 
+from .native import WirePayloadError
+
 
 BASELINE_VERSION = "1.1.3"
 SLOT_EVENT_DATA_LENGTH = 4
@@ -49,7 +51,7 @@ def parse_identity(data, raw_reply=None):
     payload = bytes(data)
     raw = bytes(raw_reply) if raw_reply is not None else payload
     if len(payload) != 22 or any(not 48 <= value <= 57 for value in payload[:3]):
-        raise ValueError("CFS identity needs three ASCII digits and nineteen serial bytes")
+        raise WirePayloadError("CFS identity needs three ASCII digits and nineteen serial bytes")
     digits = payload[:3].decode("ascii")
     return Identity(".".join(digits), payload[3:].decode("latin1"), digits, payload, raw)
 

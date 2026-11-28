@@ -240,6 +240,11 @@ PC tests with simulated replies verify that a fresh ordinary startup reply
 covers the same tick's heartbeat for that device. Events, faults and missing
 replies keep the second poll.
 
+A malformed identity reply leaves its address disconnected. Discovery retries
+that address on the next scan if it is still online. If a passive early device
+goes offline during a state read while the shared port remains available,
+polling continues for the other devices.
+
 In passive mode, `CFS_OBSERVE_EARLY ADDR=1 READ=RFID` returns one checked
 response as a status and hexadecimal payload. The available reads are `RFID`
 and `REMAIN` for all four slots, `BUFFER`, `MATERIAL`, and `CONNECTIONS`.

@@ -300,6 +300,72 @@ class PassiveLifecycleTests(unittest.TestCase):
         self.assertEqual(self.box.box_state.get_Tn_data(1, "state"), "disconnect")
         self.assertEqual(self.box.box_state.get_Tn_data(2, "state"), "connect")
 
+    def test_early_poll_disconnect_keeps_sibling_heartbeat_and_source_uncertainty(self):
+        for startup, io_failure in ((True, False), (False, True)):
+            with self.subTest(startup=startup, io_failure=io_failure):
+                self.make_box(online=(1, 1, 0, 0))
+                self.native.responses[1, 0x14] = [reply(1, 0x14, data=b"112" + b"E" * 19)]
+                timer = self.ready()
+                if not startup:
+                    self.lifecycle.get_connect_state()
+                temperature = self.box.box_state.get_Tn_data(1, "temperature")
+                self.lifecycle.report_error = lambda *args: self.fail("executed disconnect policy")
+                self.native.calls.clear()
+
+                def disconnect():
+                    self.table[0].online = 0
+                    if io_failure:
+                        raise OSError("synthetic address dropped during native I/O")
+                    return reply(1, 0x0A, data=b"\x63\x1e\x00\x01")
+
+                self.native.responses[1, 0x0A] = [disconnect]
+                self.assertEqual(self.reactor.fire(timer), self.reactor.monotonic() + 1)
+                self.assertEqual(self.box.box_state.get_Tn_data(1, "state"), "disconnect")
+                self.assertIsNone(self.box.device_versions.get(1))
+                self.assertTrue(self.box.device_versions.has_unresolved_early_source())
+                self.assertEqual(self.box.box_state.get_Tn_data(1, "temperature"), temperature)
+                self.assertNotIn(1, self.lifecycle._initialized)
+                self.assertEqual(self.lifecycle.counters[0], 5)
+                self.assertEqual(self.box.box_state.get_Tn_data(2, "state"), "connect")
+                self.native.calls.clear()
+                self.assertEqual(self.reactor.fire(timer), self.reactor.monotonic() + 1)
+                self.assertEqual(self.native.commands(), [(2, 0x0A, b"")])
+                self.table[0].online = 1
+                self.native.responses[1, 0x14] = [reply(1, 0x14, data=b"112" + b"E" * 19)]
+                self.native.calls.clear()
+                self.assertEqual(self.reactor.fire(timer), self.reactor.monotonic() + 1)
+                self.assertEqual(self.native.commands(), [(1, 0x14, b""), (1, 0x0A, b"")])
+                self.assertTrue(self.box.device_versions.observation_only(1))
+                self.assertTrue(self.box.device_versions.has_unresolved_early_source())
+                self.assertEqual(self.printer.gcode.scripts, [])
+
+    def test_early_poll_keeps_global_and_unproven_failures_terminal(self):
+        for failure in ("rebind", "shutdown", "port loss", "online generation change", "I/O error"):
+            with self.subTest(failure=failure):
+                self.make_box(online=(1, 1, 0, 0))
+                self.native.responses[1, 0x14] = [reply(1, 0x14, data=b"109" + b"E" * 19)]
+                timer = self.ready()
+                self.lifecycle.get_connect_state()
+                self.native.calls.clear()
+
+                def fail():
+                    if failure == "rebind":
+                        self.box.bind_native(self.printer, families={1: "cfs0", 2: "cfs0"})
+                    elif failure == "shutdown":
+                        self.printer.send_event("klippy:shutdown")
+                    elif failure == "port loss":
+                        self.fixture.port_present = False
+                    elif failure == "online generation change":
+                        self.box.invalidate_device(1)
+                    else:
+                        raise OSError("synthetic terminal I/O failure")
+                    return reply(1, 0x0A, data=b"\x63\x1e\x00\x01")
+
+                self.native.responses[1, 0x0A] = [fail]
+                self.assertEqual(self.reactor.fire(timer), self.reactor.NEVER)
+                self.assertEqual(self.native.commands(), [(1, 0x0A, b"")])
+                self.assertEqual(self.printer.gcode.scripts, [])
+
     def test_missing_identity_disconnects_and_retries_without_mechanics(self):
         self.make_box()
         self.native.responses[(1, 0x14)] = [None]

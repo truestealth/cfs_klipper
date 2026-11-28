@@ -447,6 +447,34 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual(self.box.state_extensions.get(address), extensions)
                 self.assertNotIn(address, self.box.slot_events)
 
+    def test_invalid_identity_leaves_sibling_live_and_is_retried(self):
+        cases = ((reply(1, 0x14, data=b"112" + b"E" * 8), True),
+                 (reply(1, 0x14, data=b"11X" + b"E" * 19), True),
+                 (reply(1, 0x14, status=0x30, data=b"\x01\x02"), True),
+                 (reply(1, 0x14, data=b"113" + b"E" * 19)[:-1], False))
+        for passive in (False, True):
+            for rejected, framed in cases:
+                with self.subTest(passive=passive, rejected=rejected):
+                    self.make_box(online=(1, 1, 0, 0), passive=passive)
+                    accepted = reply(1, 0x14, data=b"113" + b"E" * 19)
+                    self.native.responses[1, 0x14] = [rejected, accepted]
+                    timer = self.ready()
+                    self.assertEqual(self.reactor.fire(timer), self.reactor.monotonic() + 1)
+                    self.assertEqual(self.box.box_state.get_Tn_data(1, "state"), "disconnect")
+                    self.assertIsNone(self.box.device_versions.get(1))
+                    self.assertEqual(self.box.device_versions.last_raw_reply(1), rejected if framed else None)
+                    self.assertNotIn(1, self.lifecycle._initialized)
+                    self.assertEqual(self.box.box_state.get_Tn_data(2, "state"), "connect")
+                    self.assertEqual([call for call in self.native.commands() if call[0] == 1],
+                                     [(1, 0x14, b"")])
+                    self.native.calls.clear()
+                    self.assertEqual(self.reactor.fire(timer), self.reactor.monotonic() + 1)
+                    self.assertEqual(self.box.device_versions.require_supported(1).version, "1.1.3")
+                    self.assertEqual(self.box.box_state.get_Tn_data(1, "state"), "connect")
+                    self.assertEqual(self.native.commands()[-1], (2, 0x0A, b""))
+                    if passive:
+                        self.assertEqual(self.printer.gcode.scripts, [])
+
     def test_unknown_mode_and_missing_first_reply_retry_once(self):
         for first in (None, reply(1, 0x0A, data=b"\x14\x1e\x00\xff")):
             with self.subTest(first=first):
