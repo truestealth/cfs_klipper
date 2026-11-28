@@ -15,7 +15,7 @@ in `[box]` for diagnostics and individually admitted trials.
 | Preload, load and unload | T1A–T1D preload with fresh RFID and remaining data. Two full T1C load/unload cycles without manual assistance. |
 | Tool changes and print | C→A→C changes, two completed two-colour jobs, and a completed three-colour OrcaSlicer job. |
 | Pause and recovery | Ordinary pause/resume completed in a two-colour job. The three-colour job resumed after the operator reloaded C. PC tests cover the new Retry path and runout recovery. Klipper reached ready after installing the Retry build. |
-| Firmware profiles | Per-address identity and reply layout checks on PC for the six `cfs0` versions below. Hardware verification covers 1.1.3. |
+| Firmware profiles | Per-address identity and reply layout checks on PC for six normal-mode `cfs0` profiles. K1C upgrade and reconnect checks reached 1.4.2, 1.5.0 and 1.5.3. |
 | Installation and runtime | Backup and restore checked on PC and file/cache rollback checked on the printer. Python 3.8 is the project and CI default. The reference printer runs Python 3.8.2. |
 
 The [contract matrix](contract-matrix.md) records checks for each interface.
@@ -198,12 +198,19 @@ before lowering Z or draining the ending material.
 
 **Baseline. CFS MCU 1.1.3 on a K1C with K1 Series CFS Upgrade.**
 
-| CFS MCU firmware | Project target | Replacement validation |
-| --- | --- | --- |
-| 1.1.3 | Baseline | Reference hardware results above; PC regression tests |
-| 1.2.2, 1.4.2, 1.5.0 | Reference versions | Static `cfs0`/G32 comparison and PC profile/layout checks |
-| 1.5.2 | Additional compatibility target | Static comparison and PC profile/layout checks |
-| 1.5.3 | Additional compatibility target | Ordinary paths match examined 1.5.2; identity and profile checked on PC |
+| CFS MCU firmware | Box mode | Ordinary `0x0A` data | Verification |
+| --- | --- | --- | --- |
+| 1.0.8, 1.0.9, 1.1.2 | Passive observation | 4 bytes | Static comparison and PC tests |
+| 1.1.3 | Normal, baseline | 4 bytes | Reference K1C mechanics and printing, PC tests |
+| 1.2.2 | Normal | 4 bytes | Static comparison and PC tests |
+| 1.4.2 | Normal | 6 bytes | K1C upgrade and startup, static comparison, PC tests |
+| 1.5.0 | Normal | 6 bytes | K1C upgrade and startup, static comparison, PC tests |
+| 1.5.2 | Normal | 6 bytes | Static comparison and PC tests |
+| 1.5.3 | Normal | 6 bytes | K1C upgrade and startup, static comparison, PC tests |
+
+The K1C G32 upgrade path was **1.1.3 → 1.4.2 → 1.5.0 → 1.5.3**. After each
+transfer, the CFS reported the same serial and Klipper reached ready. The
+mechanical and print checks above were performed on 1.1.3.
 
 Compatibility is recorded per CFS hardware variant, MCU firmware and retained
 host-library version. A successful check on one MCU version does not validate
@@ -217,14 +224,21 @@ different serial numbers also clear the previously confirmed family.
 
 The comparison covers first-generation `cfs0`/G32 applications. CFS2 (`cfs6`) and
 configurations with an external CFS-C cutter require their own validation.
-The G30 images for 1.1.3, 1.2.2, 1.4.2, 1.5.0 and 1.5.2 match the corresponding
-G32 application binaries byte for byte. This establishes application code
-equivalence. The G30 loader and printer mechanics require separate verification.
+The G30 images for 1.0.8, 1.1.2, 1.1.3, 1.2.2, 1.4.2, 1.5.0 and 1.5.2 match
+the corresponding G32 application binaries byte for byte. The G30 loader and
+printer mechanics require separate verification.
+
+The firmware maintenance tool lists 21 application images. Hardware maintenance
+is limited to nine images for the exact `cfs0_050_G32` loader. See the
+[firmware maintenance guide](installation.md#cfs-firmware-maintenance).
 
 For early `cfs0` 1.0.8, 1.0.9 and 1.1.2, passive mode covers `0x14` identity
 and four-byte `0x0A` state, fault and slot-event observations. The MCU can
 consume a pending notification when it answers `0x0A`. Box records the reply
 without running filament recovery or updating saved spool data.
+PC tests with simulated replies verify that a fresh ordinary startup reply
+covers the same tick's heartbeat for that device. Events, faults and missing
+replies keep the second poll.
 
 In passive mode, `CFS_OBSERVE_EARLY ADDR=1 READ=RFID` returns one checked
 response as a status and hexadecimal payload. The available reads are `RFID`
@@ -289,6 +303,12 @@ Coverage is limited to the documented interfaces and operation paths.
   not establish physical completion.
 - The later commands `0x12` and `0x5B`–`0x5D` are absent.
 
+In normal mode, unloading from a known 1.1.3 source coordinates the head and CFS
+when filament is reported in the head and verifies a clear path with fresh
+readings after the return. Box caps the effective speed of its normal-mode
+material-change purge at 360 mm/min for a 1.1.3 target, based on the target
+profile independently of the source profile.
+
 #### 1.2.2 — examined baseline interfaces retained
 
 No changes were found in the examined application command set, existing request
@@ -304,17 +324,15 @@ not establish equivalence of the complete firmware.
 - Slot-event replies with status `0x30` retain four data bytes. Decode the status
   before selecting the payload layout.
 - Entering/leaving print mode and starting material retraction now participate
-  in RFID usage tracking. The MCU updates consumed length and writes tag data;
-  the host must account for that lifecycle without duplicating consumption.
+  in RFID usage tracking. The MCU updates consumed length and writes tag data.
 - Commands `0x5B`–`0x5D` add UID-derived identification, secure-chip exchange and
   factory-test paths. Availability of a command does not establish the presence
   of the optional hardware.
 
 #### 1.5.0 — buffer recovery and tag filtering
 
-- The buffer watchdog adds an autonomous channel-motor start/stop attempt during
-  buffer feeding. This changes physical behavior, beyond adding diagnostic logs;
-  host retries must account for the MCU's own recovery attempt.
+- During buffer feeding, the MCU watchdog adds an autonomous attempt to start
+  and stop the channel motor.
 - Additional tag-state checks can make RFID data unavailable. The response
   layouts of `0x02` and `0x03` remain unchanged, while the selected RFID or
   remaining-percentage result can differ.
@@ -330,9 +348,8 @@ not establish equivalence of the complete firmware.
   its configured speed. Reaching the requested distance and stopping on a
   stall or iteration limit all return status `0x00`, so that reply alone cannot
   establish distance completion.
-- The retained `serial_485.so` applies a different command-specific retry policy
-  to `0x12` than to `0x10`. The examined stock `box` does not use `0x12`; the new
-  command is not automatically substituted into its operation sequence.
+- The retained `serial_485.so` applies different retry policies to `0x12` and
+  `0x10`. This extension and the examined stock Box use staged `0x10` for loading.
 
 #### 1.5.3 — ordinary operation contract retained from 1.5.2
 
@@ -342,8 +359,9 @@ purpose is not independently established. Ordinary command paths, response
 layouts and loading/unloading algorithms match 1.5.2.
 
 Versions 1.5.2 and 1.5.3 can share the ordinary-operation compatibility profile
-while retaining their exact reported identities. Factory tests differ; neither
-version has hardware acceptance of the open replacement.
+while retaining their exact reported identities. Factory tests differ. After
+the 1.5.3 upgrade, Klipper reached ready with the same CFS. Mechanical validation
+for both versions remains pending.
 
 <a id="status-contract"></a>
 
