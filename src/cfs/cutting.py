@@ -117,7 +117,7 @@ class Cutter:
         if not self.sensor.switch_pin or not self.sensor.active:
             raise RuntimeError("a configured active cutter switch is required")
 
-    def _preflight_cut(self):
+    def _preflight_cut(self, check=None):
         cfg = self.box.boxcfg
         if type(cfg.cut_run_count) is not int:
             raise ValueError("cut_run_count must be an integer")
@@ -129,7 +129,8 @@ class Cutter:
         for name in required:
             if getattr(cfg, name, None) is None:
                 raise ValueError("cutting requires configured %s" % name)
-        check = self.box.host_guard()
+        if check is None:
+            check = self.box.host_guard()
         if (self.sensor.switch_pin and self.sensor.cut_present
                 and getattr(getattr(self.box, "lifecycle", None), "passive", None) is False):
             raise RuntimeError("cut entry needs a released cutter switch")
@@ -155,7 +156,7 @@ class Cutter:
             # route. Reject a rear entry rather than inventing a recovery move.
             raise RuntimeError("cut entry requires Y at or before configured safe Y")
 
-    def move_to_cut(self, report_error=True):
+    def move_to_cut(self, report_error=True, *, check=None):
         """Run bounded strokes; True without a switch is only a motion result.
 
         The sensed branch retains the stock sticky observation and five return
@@ -165,14 +166,15 @@ class Cutter:
         the head afterward. This helper does not invent a release movement.
         """
         box, cfg = self.box, self.box.boxcfg
-        check = box.host_guard()
-        self._preflight_cut()
+        if check is None:
+            check = box.host_guard()
+        self._preflight_cut(check)
         count = cfg.cut_run_count
         if "x" not in self._homed(check):
             self._run(check, "G28 X Y")
             self._run(check, "BED_MESH_CLEAR")
             self._run(check, "M400")
-            self._preflight_cut()
+            self._preflight_cut(check)
         if self._call(check, box.get_filament_sensor_detect) is False:
             logging.warning("No filament found.")
             return True
@@ -256,11 +258,12 @@ class Cutter:
         self._restore_limits(check, limits)
         return True
 
-    def cut_material(self):
-        check = self.box.host_guard()
-        self._preflight_cut()
+    def cut_material(self, *, check=None):
+        if check is None:
+            check = self.box.host_guard()
+        self._preflight_cut(check)
         self._call(check, self.motion.close_model_fan)
-        result = self.move_to_cut()
+        result = self.move_to_cut(check=check)
         check()
         return result
 

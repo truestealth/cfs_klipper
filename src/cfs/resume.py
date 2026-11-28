@@ -47,7 +47,7 @@ class Resume:
         if "tnn_map" in hints:
             box.box_state.Tnn_map.update(hints["tnn_map"])
         if "last_cmd" in hints:
-            box.last_cmd = hints["last_cmd"]
+            box.restore_source_hint(hints["last_cmd"])
 
     def cmd_box_resume_extrude(self, gcmd):
         box, state = self.box, self.box.box_state
@@ -92,6 +92,10 @@ class Resume:
             source_content = state.get_Tnn_content(source)
         if source_content != content or box.error not in (None, "filament_err"):
             return
+        try:
+            checks.append(box.mechanics_guard(content["addr"], operation=False))
+        except RuntimeError as error:
+            raise gcmd.error(str(error)) from error
         # A saved source is not evidence of filament physically in the head.
         if not call(box.get_filament_sensor_detect):
             return

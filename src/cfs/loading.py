@@ -2,15 +2,37 @@
 
 import math
 
+from .lifecycle import MechanicalAdmissionError
+
 
 class Loading:
     def __init__(self, box):
         self.box = box
 
+    def _operation_guard(self, address):
+        box = self.box
+        source = box.operations.source if box.operations.active else box.last_cmd
+        source_content = box.box_state.Tnn_content.get(source)
+        addresses = (address, source_content["addr"]) if source_content is not None else (address,)
+        return box.mechanics_guard(*addresses, unknown_source=source_content is None)
+
+    def _tighten_connected(self, guard, action):
+        box = self.box
+        for address in range(1, 5):
+            if box.box_state.get_Tn_data(address, "state") != "connect":
+                continue
+            try:
+                check = box.mechanics_guard(address, check_source_hint=False)
+            except MechanicalAdmissionError:
+                continue
+            box.communication_tighten_up_enable(address, action)
+            check()
+            guard()
+
     def move_head(self):
         """Feed five millimeters at the head, retaining absolute E mode."""
         box = self.box
-        guard = box.host_guard()
+        guard = self._operation_guard(box.operations.address)
         move = box._printer.lookup_object("gcode_move")
         guard()
         absolute = move.absolute_extrude
@@ -23,7 +45,7 @@ class Loading:
     def stage6(self, address, target):
         """Send the head-arrival stage for the operation's physical target."""
         box = self.box
-        guard = box.host_guard(address)
+        guard = self._operation_guard(address)
         content = box.box_state.get_Tnn_content(target)
         if content["addr"] != address:
             raise ValueError("head target does not match its address")
@@ -48,7 +70,7 @@ class Loading:
         box = self.box
         content = box.box_state.get_Tnn_content(tnn)
         address, slot = content["addr"], content["num"]
-        guard = box.host_guard(address)
+        guard = self._operation_guard(address)
         cfg, reactor = box.boxcfg, box._reactor
         amount = cfg.extrude_material_len_for_box
         # The source passes getfloat output to a strict byte encoder. Preserve
@@ -119,7 +141,7 @@ class Loading:
             raise RuntimeError("material trial stops before automatic loading recovery")
         content = box.box_state.get_Tnn_content(tnn)
         address, slot = content["addr"], content["num"]
-        guard = box.host_guard(address)
+        guard = self._operation_guard(address)
 
         if retry_type == "auto_retry_filament_sensor":
             box.make_material_loose()
@@ -169,7 +191,7 @@ class Loading:
         box = self.box
         content = box.box_state.get_Tnn_content(tnn)
         address, slot = content["addr"], content["num"]
-        guard = box.host_guard(address)
+        guard = self._operation_guard(address)
         box.extrude_tnn = tnn
 
         def fail(key):
@@ -233,40 +255,42 @@ class Loading:
         return fail("key_extrude_err2")
 
 
-    def box_extrude_material(self, tnn):
+    def box_extrude_material(self, tnn, *, source=None):
         """Load a physical slot through the retained box and head actions."""
         box = self.box
-        guard = box.host_guard()
         content = box.box_state.get_Tnn_content(tnn)
         address, slot = content["addr"], content["num"]
-        guard = box.host_guard(address)
         owns_operation = not box.operations.active
         if not owns_operation:
             box.operations._check(box.operations._serial, check_error=False)
             if box.operations.target != tnn:
                 raise RuntimeError("a nested load must use its owning operation's target")
+        if box.last_cmd is not None:
+            source = box.last_cmd
+        elif not owns_operation:
+            source = box.operations.source
+        source_content = box.box_state.Tnn_content.get(source)
+        addresses = (address, source_content["addr"]) if source_content is not None else (address,)
+        guard = box.mechanics_guard(*addresses, unknown_source=source_content is None)
         printing = box.print_stats.state in ("printing", "paused")
         if printing:
             if not box.store.update("last_cmd", last_cmd=tnn):
                 raise OSError("Unable to save the requested CFS target")
             box.box_state.tn_save_data = box.store.base_data
-        source = box.last_cmd if box.last_cmd is not None else box.last_cmd_tmp
+            guard()
         if owns_operation:
             box.operations.begin(source, tnn, address)
         elif box.operations.address != address:
             raise RuntimeError("a nested load must use its owning operation's address")
         serial = box.operations._serial
-        guard = box.host_guard(address)
         try:
+            guard = box.mechanics_guard(*addresses, unknown_source=source_content is None)
             ready = box.wait_box_preloading(address)
             guard()
             if not ready and not box.is_use_ending_material:
                 return False
             if not printing:
-                for other in range(1, 5):
-                    if box.box_state.get_Tn_data(other, "state") == "connect":
-                        box.communication_tighten_up_enable(other, "DISABLE")
-                        guard()
+                self._tighten_connected(guard, "DISABLE")
             position = box.toolhead.get_position()
             guard()
             if position[1] <= box.boxcfg.safe_pos_y:
@@ -309,10 +333,7 @@ class Loading:
             if result is False:
                 return False
             if box.print_stats.state not in ("printing", "paused"):
-                for other in range(1, 5):
-                    if box.box_state.get_Tn_data(other, "state") == "connect":
-                        box.communication_tighten_up_enable(other, "ENABLE")
-                        guard()
+                self._tighten_connected(guard, "ENABLE")
             box.last_cmd = tnn
             box.update_filament_pos(tnn, tnn)
             guard()

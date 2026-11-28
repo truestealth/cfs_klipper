@@ -2,7 +2,7 @@
 
 import math
 
-from .lifecycle import LifecycleStopped
+from .lifecycle import LifecycleStopped, MechanicalAdmissionError
 from .native import build_request, slot_mask
 
 
@@ -10,10 +10,14 @@ class Runout:
     def __init__(self, box):
         self.box = box
 
-    def _calls(self, addresses=(), operation=True):
-        guards = [self.box.lifecycle._report_guard(operation=operation)]
-        guards.extend(self.box.lifecycle._report_guard(address, operation=operation)
-                      for address in set(addresses))
+    def _calls(self, addresses=(), operation=True, *, unknown_source=None):
+        if unknown_source is None:
+            guards = [self.box.lifecycle._report_guard(operation=operation)]
+            guards.extend(self.box.lifecycle._report_guard(address, operation=operation)
+                          for address in set(addresses))
+        else:
+            guards = [self.box.mechanics_guard(*addresses, unknown_source=unknown_source,
+                                               operation=operation)]
 
         def call(function, *args, **kwargs):
             for guard in guards:
@@ -63,7 +67,7 @@ class Runout:
         box, state = self.box, self.box.box_state
         source = box.last_cmd
         address = state.get_Tnn_content(source)["addr"]
-        guards = [self._calls([address])]
+        guards = [self._calls([address], unknown_source=False)]
 
         def call(function, *args, **kwargs):
             def check():
@@ -78,7 +82,11 @@ class Runout:
 
         for candidate in self._matching_materials(source):
             target_address = state.get_Tnn_content(candidate)["addr"]
-            guards.append(self._calls([target_address]))
+            try:
+                candidate_guard = self._calls([target_address], unknown_source=False)
+            except MechanicalAdmissionError:
+                continue
+            guards.append(candidate_guard)
             if call(box.is_material_available, candidate):
                 for logical, physical in list(state.get_Tnn_map().items()):
                     if physical == source:
@@ -93,7 +101,8 @@ class Runout:
         result, not proof that the path is physically empty.
         """
         box = self.box
-        call = self._calls(self._source_addresses())
+        addresses = self._source_addresses()
+        call = self._calls(addresses, unknown_source=not addresses)
         if getattr(box.boxcfg, "has_extrude_pos", 1) == 0:
             box.motion._positions("safe_pos_y")
         run = lambda command: call(box.gcode.run_script_from_command, command)
@@ -117,7 +126,7 @@ class Runout:
             call(box.motion.go_to_extrude_pos)
             result = call(box.check_and_extrude, 80, velocity, wait=False)
             for address in range(1, 5):
-                if call(box.check_connect, address):
+                if call(box.check_connect, address) and box.device_versions.profile(address) is not None:
                     call(box.communication_get_box_state, address)
                     # Preserve the original absolute reactor deadline.
                     call(box._reactor.pause, 0.2)
@@ -143,7 +152,7 @@ class Runout:
         serial = operation._serial if operation is not None else None
         if active and not addresses:
             raise RuntimeError("CFS drain needs the current filament source")
-        call = self._calls(addresses)
+        call = self._calls(addresses, unknown_source=not addresses)
         call(box.set_head_runout_enabled, False)
         call(box.gcode.run_script_from_command, "M400")
         if call(self.extrusion_all_materials) is False:
@@ -169,7 +178,8 @@ class Runout:
 
     def cmd_extrusion_all_materials(self, gcmd):
         box = self.box
-        call = self._calls(self._source_addresses())
+        addresses = self._source_addresses()
+        call = self._calls(addresses, unknown_source=not addresses)
         if call(self.extrusion_all_materials) is False:
             call(box.clear_err)
             call(box.box_state.clear_e_err)
@@ -189,7 +199,7 @@ class Runout:
         addresses = self._source_addresses()
         if box.error == "filament_err" and box.error_tnn["addr"] is not None:
             addresses.append(box.error_tnn["addr"])
-        call = self._calls(addresses)
+        call = self._calls(addresses, unknown_source=not self._source_addresses())
         if box.error == "filament_err":
             address = box.error_tnn["addr"]
             if address is None:
@@ -224,7 +234,7 @@ class Runout:
     def material_auto_refill(self, eventtime):
         box, state = self.box, self.box.box_state
         source = box.last_cmd
-        guards = [self._calls(self._source_addresses(), operation=False)]
+        guards = [self._calls(self._source_addresses(), operation=False, unknown_source=False)]
         expected_source = source
         handing_off = False
 
@@ -249,7 +259,10 @@ class Runout:
         target = None
         for candidate in candidates:
             candidate_address = state.get_Tnn_content(candidate)["addr"]
-            candidate_call = self._calls([address, candidate_address], operation=False)
+            try:
+                candidate_call = self._calls([candidate_address], operation=False, unknown_source=False)
+            except MechanicalAdmissionError:
+                continue
             guards.append(candidate_call)
             available = call(box.is_material_available, candidate)
             if available:
@@ -268,6 +281,8 @@ class Runout:
                  {"last_tnn": box.last_cmd_tmp, "tnn": box.last_cmd_tmp,
                   "addr": address, "filament_sensor_enable": False})
             return
+        # The logical tool handoff clears last_cmd and must be safe with no source.
+        guards.append(self._calls(operation=False, unknown_source=True))
         call(box.gcode.respond_info, "next_tnn = %s" % target)
         box.last_cmd_tmp, box.last_cmd = source, None
         expected_source = None
@@ -296,7 +311,7 @@ class Runout:
             return
         content = box.box_state.get_Tnn_content(source)
         address, slot = content["addr"], content["num"]
-        guarded = self._calls([address], operation=False)
+        guarded = self._calls([address], operation=False, unknown_source=False)
 
         def current():
             guarded(lambda: None)

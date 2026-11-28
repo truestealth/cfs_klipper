@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from cfs.lifecycle import LifecycleStopped
 from cfs.native import build_request
 import test_tool_actions
+from test_box_data import CommandError
 from test_native import reply
 
 
@@ -247,8 +248,9 @@ class RecoveryActionTests(unittest.TestCase):
         self.make_box()
         self.box.inside_auto_refill = True
         self.reactor.on_pause = self.lifecycle.shutdown
-        with self.assertRaises(LifecycleStopped):
+        with self.assertRaisesRegex(CommandError, "CFS lifecycle stopped") as error:
             self.command("WAIT_EXTRUSION_ALL_MATERIALS")
+        self.assertIsInstance(error.exception.__cause__, LifecycleStopped)
         self.assertEqual(self.reactor.pauses, [1])
         self.assertFalse(self.box.inside_auto_refill)
         self.assertFalse(self.box.inside_extrusion_all_materials)

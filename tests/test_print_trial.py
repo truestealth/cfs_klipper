@@ -60,7 +60,7 @@ class PrintTrialTests(unittest.TestCase):
         config_status = SimpleNamespace(get_status=lambda eventtime: deepcopy(self.configuration))
         versions = SimpleNamespace(require_supported=lambda address: SimpleNamespace(version="1.1.3"),
             generation=lambda address: self.device_generation, get=lambda address: self.identity,
-            observation_only=lambda address: False, has_observation_only=lambda: False)
+            observation_only=lambda address: False, has_unresolved_early_source=lambda: False)
         heater = SimpleNamespace(can_extrude=True, min_extrude_temp=170, max_temp=300,
             get_temp=lambda eventtime: (220.0, 220.0))
         self.factors = {"speed_factor": 1.0, "extrude_factor": 1.0}
@@ -147,6 +147,8 @@ class PrintTrialTests(unittest.TestCase):
         box.operations = OperationContext(box)
         box.print_trial = self.trial
         box.host_guard = lambda address=None: self.trial.guard(address)
+        box._source_from_restore = False
+        box.mechanics_guard = lambda *args, **kwargs: Box.mechanics_guard(box, *args, **kwargs)
         box.record_tn_cur_tnn = lambda value: self.events.append(("metadata", value))
         box.record_tn_move_z = lambda value: self.events.append(("record_z", value))
         box.get_purge_in_prime_tower = lambda: False

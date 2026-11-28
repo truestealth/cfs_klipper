@@ -187,7 +187,8 @@ class LifecycleTests(unittest.TestCase):
         count = len(self.native.calls)
         before = self.box.store.path.read_bytes()
         scripts = list(self.printer.gcode.scripts)
-        self.assertFalse(self.box.Tn_action("T1A"))
+        with self.assertRaisesRegex(RuntimeError, "early CFS firmware"):
+            self.box.Tn_action("T1A")
         self.box.print_stats.state = "printing"
         with self.assertRaisesRegex(RuntimeError, "early CFS firmware"):
             self.box.loading.box_extrude_material("T1A")
@@ -225,17 +226,126 @@ class LifecycleTests(unittest.TestCase):
                     head = self.printer.objects["filament_switch_sensor head"].runout_helper
                     for filament_present in (True, False):
                         head.filament_present = filament_present
-                        self.assertFalse(self.box.Tn_action("T2A"))
+                        with self.assertRaisesRegex(RuntimeError, "cannot be ruled out"):
+                            self.box.Tn_action("T2A")
                         self.assertIsNone(self.box.last_cmd)
                     self.box.last_cmd = "T1A"
                     self.box.last_cmd_tmp = "T2B"
-                    self.assertFalse(self.box.Tn_action("T2A"))
+                    with self.assertRaisesRegex(RuntimeError, "early CFS firmware"):
+                        self.box.Tn_action("T2A")
                     self.assertEqual(self.box.last_cmd, "T1A")
                     self.assertEqual(self.box.last_cmd_tmp, "T2B")
                 self.assertEqual(self.printer.records, [])
                 self.assertEqual(self.box.store.path.read_bytes(), saved)
                 self.assertEqual(self.printer.gcode.scripts, scripts)
                 self.assertEqual(self.native.calls, calls)
+
+    def test_lost_early_source_blocks_registered_mechanics_and_replacement(self):
+        from test_host_actions import HostCommand
+
+        self.make_box(online=(1, 1, 0, 0))
+        self.native.responses[1, 0x14] = [reply(1, 0x14, data=b"112" + b"E" * 19)]
+        self.ready()
+        self.lifecycle.get_connect_state()
+        self.lifecycle.aggregate_state()
+        self.table[0].online = 0
+        self.lifecycle.get_connect_state()
+        self.lifecycle.aggregate_state()
+        for replacement in (None, b"112" + b"R" * 19):
+            with self.subTest(replacement=replacement):
+                if replacement is not None:
+                    self.table[0].online = 1
+                    self.native.responses[1, 0x14] = [reply(1, 0x14, data=replacement)]
+                    self.lifecycle.get_connect_state()
+                self.box.virtual_sdcard.get_first_Tn = lambda default: "T4"
+                self.box.virtual_sdcard.do_resume_status = False
+                self.box.last_cmd_tmp = "T2B"
+                self.native.calls.clear()
+                self.printer.gcode.scripts.clear()
+                for command, parameters in (
+                        ("CFS_PRINT_START_GUARD", {}), ("T2A", {}),
+                        ("BOX_RETRUDE_MATERIAL_WITH_TNN", {"TNN": "T2A"}),
+                        ("BOX_CUT_MATERIAL", {}), ("BOX_EXTRUSION_ALL_MATERIALS", {}),
+                        ("BOX_TN_EXTRUDE", {}), ("BOX_MATERIAL_FLUSH", {}),
+                        ("BOX_MATERIAL_CHANGE_FLUSH", {"LAST_TNN": "T2B", "TNN": "T2A"})):
+                    with self.subTest(command=command), self.assertRaisesRegex(CommandError, "cannot be ruled out"):
+                        self.printer.gcode.commands[command](HostCommand(parameters))
+                self.assertEqual(self.native.calls, [])
+                self.assertEqual(self.printer.gcode.scripts, [])
+                self.assertEqual(self.printer.records, [])
+                self.box.mechanics_guard(2)()
+                self.assertTrue(self.box.device_versions.has_unresolved_early_source())
+
+    def test_unknown_online_box_requires_positive_admission_without_early_history(self):
+        from test_host_actions import HostCommand
+
+        self.make_box(online=(0, 1, 0, 0))
+        self.ready()
+        self.lifecycle.get_connect_state()
+        self.lifecycle.aggregate_state()
+        self.table[0].online = 1
+        self.native.calls.clear()
+        for command in ("T2A", "BOX_MOVE_TO_CUT", "BOX_TN_EXTRUDE"):
+            with self.subTest(command=command), self.assertRaisesRegex(CommandError, "address 1 is disconnected"):
+                self.printer.gcode.commands[command](HostCommand({}))
+        self.assertFalse(self.box.device_versions.has_unresolved_early_source())
+        self.assertEqual(self.native.calls, [])
+        self.assertEqual(self.printer.records, [])
+
+    def test_replacement_early_digits_preserve_uncertainty_without_granting_observation(self):
+        from test_host_actions import HostCommand
+
+        self.make_box(online=(1, 1, 0, 0))
+        self.ready()
+        self.lifecycle.get_connect_state()
+        self.lifecycle.aggregate_state()
+        self.box.virtual_sdcard.get_first_Tn = lambda default: "T4"
+        start = self.printer.gcode.commands["CFS_PRINT_START_GUARD"]
+        start(HostCommand({}))
+        self.box.restore_source_hint("T2B")
+        self.box.invalidate_device(1)
+        with self.assertRaisesRegex(CommandError, "No confirmed supported CFS identity"):
+            start(HostCommand({}))
+        self.native.responses[1, 0x14] = [reply(1, 0x14, data=b"112" + b"R" * 19)]
+        self.lifecycle.get_connect_state()
+        self.assertFalse(self.box.device_versions.observation_only(1))
+        self.assertIsNone(self.box.device_versions.profile(1))
+        self.table[0].online = 0
+        self.lifecycle.get_connect_state()
+        self.box.last_cmd = None
+        with self.assertRaisesRegex(CommandError, "cannot be ruled out"):
+            start(HostCommand({}))
+        self.box.mechanics_guard(2)()
+
+    def test_returned_serial_requires_fresh_path_clearance_before_unknown_source_retract(self):
+        self.make_box(online=(1, 1, 0, 0))
+        serial = b"E" * 19
+        self.native.responses[1, 0x14] = [reply(1, 0x14, data=b"112" + serial)]
+        self.ready()
+        self.lifecycle.get_connect_state()
+        self.table[0].online = 0
+        self.lifecycle.get_connect_state()
+        self.table[0].online = 1
+        self.native.responses[1, 0x14] = [reply(1, 0x14, data=b"113" + serial)]
+        self.lifecycle.get_connect_state()
+        self.assertEqual(self.box.device_versions.profile(1).version, "1.1.3")
+        self.assertTrue(self.box.device_versions.has_unresolved_early_source())
+        self.native.calls.clear()
+        self.printer.gcode.scripts.clear()
+        state = b"\x14\x1e\x00\x00"
+        self.native.responses[1, 0x0A] = [reply(1, 0x0A, status=0x50, data=state), reply(1, 0x0A, data=state)]
+        self.native.responses[1, 0x05] = [reply(1, 0x05, data=b"\x02")] * 2
+        self.native.responses[1, 0x08] = [reply(1, 0x08, data=b"\x00")] * 4
+        self.native.responses[2, 0x08] = [reply(2, 0x08, data=b"\x00")] * 2
+        with self.assertRaisesRegex(RuntimeError, "cannot be ruled out"):
+            self.box.box_retrude_material()
+        self.assertEqual(self.native.commands(), [(1, 0x0A, b""), (1, 0x08, b"\x01"), (1, 0x05, b"")])
+        self.assertTrue(all(timeout == 2 and flags == (False,) for _, timeout, flags in self.native.calls))
+        self.assertTrue(self.box.device_versions.has_unresolved_early_source())
+        self.assertEqual(self.printer.gcode.scripts, [])
+        self.assertTrue(self.box.box_retrude_material())
+        self.assertFalse(self.box.device_versions.has_unresolved_early_source())
+        self.assertFalse(any(command in (0x04, 0x11) for _, command, _ in self.native.commands()))
 
     def test_registration_aliases_ready_order_and_borrowed_transport(self):
         self.make_box()

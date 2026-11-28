@@ -279,8 +279,9 @@ class PhaseActionTests(unittest.TestCase):
     def test_shutdown_in_final_feed_stops_old_phase_and_restores_permission(self):
         self.make_box()
         self.reactor.on_pause = lambda: self.printer.send_event("klippy:shutdown")
-        with self.assertRaises(LifecycleStopped):
+        with self.assertRaisesRegex(CommandError, "lifecycle stopped") as raised:
             self.command("BOX_EXTRUDE_MATERIAL", TNN="T1A")
+        self.assertIsInstance(raised.exception.__cause__, LifecycleStopped)
         self.assertIsNone(self.box.last_cmd)
         self.assertFalse(self.box.operations.active)
         self.assertTrue(self.box.heart_process_enable[0])

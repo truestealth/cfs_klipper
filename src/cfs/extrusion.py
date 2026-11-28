@@ -19,7 +19,7 @@ class Extrusion:
     def quickly_wait_heating(self, temperature):
         """Set the target until the measured temperature is within two degrees."""
         box = self.box
-        guard = box.host_guard()
+        guard = box._filament_guard()
         while True:
             guard()
             box.gcode.run_script_from_command("M104 S%d" % temperature)
@@ -35,7 +35,7 @@ class Extrusion:
 
     def cmd_Tn_Extrude(self, gcmd):
         """Forward configured values to the extrusion action, discarding its result."""
-        guard = self.box.host_guard()
+        guard = self.box._filament_guard()
         cfg = self.box.boxcfg
         guard()
         self.box.Tn_Extrude(cfg.Tn_extrude, cfg.Tn_extrude_velocity,
@@ -158,6 +158,7 @@ class Extrusion:
         if in_resume:
             logging.warning("In resume, can not flush material now")
             return
+        guard = box._filament_guard()
         cfg = box.boxcfg
         length = gcmd.get_int("LEN", cfg.Tn_retrude, minval=0, maxval=200)
         try:
@@ -210,7 +211,7 @@ class Extrusion:
     def Tn_Extrude(self, extrude, velocity, temp, percent=None, tnn=None,
                    error_report=True):
         box, cfg = self.box, self.box.boxcfg
-        guard = box.host_guard()
+        guard = box._filament_guard(tnn)
         if (tnn is not None and (percent is None or len(percent) == 1)
                 and extrude >= 2 * cfg.buffer_empty_len):
             self._require_clean_positions()

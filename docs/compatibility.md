@@ -233,6 +233,11 @@ application analysis and PC tests. Mechanical operation requires separate
 verification.
 In a mixed chain, an active change or retract with an unresolved filament
 source is blocked if an early unit might still have filament in the path.
+The current Klipper process remembers the early unit as a possible source after
+it disconnects. Power-loss restoration supplies only a saved tool hint. To
+clear the possible source, the extension must identify the same serial on
+supported firmware and confirm a clear path with fresh mode, connection, buffer
+and physical head-sensor readings.
 
 #### Changes before the 1.1.3 baseline
 

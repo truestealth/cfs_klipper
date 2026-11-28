@@ -9,12 +9,20 @@ from cfs.loading import Loading
 from cfs.state import BoxState
 
 
+class FixtureBox(SimpleNamespace):
+    operations = SimpleNamespace(active=False, address=2)
+    last_cmd = None
+
+    def mechanics_guard(self, *addresses, unknown_source=False, check_source_hint=True):
+        return self.host_guard()
+
+
 class LoadingTests(unittest.TestCase):
     def setUp(self):
         self.commands = []
         self.stages = []
         self.move = SimpleNamespace(absolute_extrude=True)
-        self.box = SimpleNamespace(
+        self.box = FixtureBox(
             box_state=BoxState(),
             host_guard=lambda *args: lambda: None,
             _printer=SimpleNamespace(lookup_object=lambda name: self.move),
@@ -46,7 +54,7 @@ class Stage8Tests(unittest.TestCase):
         self.commands, self.waits, self.requests, self.calls = [], [], [], []
         self.state = BoxState()
         self.state.modify_Tn_inner_data(0, 1, uppart="buffer")
-        self.box = SimpleNamespace(
+        self.box = FixtureBox(
             box_state=self.state, boxcfg=SimpleNamespace(extrude_material_times=2,
                 extrude_material_len_for_extruder=18, extrude_material_velocity=180,
                 extrude_material_len_for_box=3),
@@ -105,7 +113,7 @@ class Stage8Tests(unittest.TestCase):
 class PartTests(unittest.TestCase):
     def setUp(self):
         self.stages, self.errors = [], []
-        self.box = SimpleNamespace(
+        self.box = FixtureBox(
             box_state=BoxState(), host_guard=lambda *args: lambda: None,
             extrude_tnn=None, extrude_process_stage7_flag_when_retry_loose=False,
             extrude_process_stage7_flag=False, extrude_process_stage7_ret=None,
@@ -156,7 +164,7 @@ class LoadTests(unittest.TestCase):
         operations.begin = begin
         operations.arm_head = lambda: events.append("arm")
         operations.cancel = lambda: events.append("cancel")
-        box = SimpleNamespace(
+        box = FixtureBox(
             host_guard=lambda *args: lambda: None, print_stats=SimpleNamespace(state="standby"),
             box_state=state, last_cmd=None, last_cmd_tmp=None, operations=operations,
             is_use_ending_material=False, heart_process_enable=[True] * 4,
@@ -182,7 +190,7 @@ class LoadTests(unittest.TestCase):
 class RetryTests(unittest.TestCase):
     def test_second_sensor_mutates_counters_and_runs_ordered_recovery(self):
         actions = []
-        box = SimpleNamespace(box_state=BoxState(), host_guard=lambda *args: lambda: None,
+        box = FixtureBox(box_state=BoxState(), host_guard=lambda *args: lambda: None,
             communication_set_box_mode=lambda *args: actions.append(("mode", args)) or True,
             communication_retrude_process=lambda *args: actions.append(("retract", args)) or True,
             communication_extrude_process=lambda *args, **kw: actions.append(("feed", args, kw)) or True)
@@ -196,7 +204,7 @@ class RetryTests(unittest.TestCase):
 
     def test_gear_retry_continues_after_false_retract(self):
         actions = []
-        box = SimpleNamespace(box_state=BoxState(), host_guard=lambda *args: lambda: None,
+        box = FixtureBox(box_state=BoxState(), host_guard=lambda *args: lambda: None,
             cutter=SimpleNamespace(move_to_cut=lambda: actions.append("cut")),
             box_retrude_material=lambda: actions.append("retract") or False,
             gcode=SimpleNamespace(run_script_from_command=actions.append),
@@ -211,7 +219,7 @@ class RetryTests(unittest.TestCase):
 
 class HeadArrivalTests(unittest.TestCase):
     def test_event_during_stage4_consumes_success_snapshot(self):
-        box = SimpleNamespace(box_state=BoxState(), host_guard=lambda *args: lambda: None,
+        box = FixtureBox(box_state=BoxState(), host_guard=lambda *args: lambda: None,
             extrude_tnn=None, extrude_process_stage7_flag_when_retry_loose=False,
             extrude_process_stage7_flag=False, extrude_process_stage7_ret=None,
             extrude_process_state=None, error_tnn={})
@@ -230,7 +238,7 @@ class HeadArrivalTests(unittest.TestCase):
 class ExtraLoadingTests(unittest.TestCase):
     def test_connection_retry_uses_default_reports_and_keeps_counters(self):
         calls = []
-        box = SimpleNamespace(box_state=BoxState(), host_guard=lambda *args: lambda: None,
+        box = FixtureBox(box_state=BoxState(), host_guard=lambda *args: lambda: None,
             communication_set_box_mode=lambda *args: calls.append(("mode", args)) or True,
             communication_retrude_process=lambda *args: calls.append(("retract", args)) or True,
             communication_extrude_process=lambda *args, **kwargs: calls.append(("feed", args, kwargs)) or True)
@@ -242,7 +250,7 @@ class ExtraLoadingTests(unittest.TestCase):
 
     def test_first_sensor_increments_only_its_counter_after_loose(self):
         events = []
-        box = SimpleNamespace(box_state=BoxState(), host_guard=lambda *args: lambda: None,
+        box = FixtureBox(box_state=BoxState(), host_guard=lambda *args: lambda: None,
             make_material_loose=lambda: events.append("loose"))
         loading = Loading(box)
         loading.box_extrude_material_part = lambda target, retry: events.append(retry[:]) or True
@@ -252,7 +260,7 @@ class ExtraLoadingTests(unittest.TestCase):
 
     def test_callback_during_pause_consumes_saved_state_not_clobbered_global(self):
         errors = []
-        box = SimpleNamespace(box_state=BoxState(), host_guard=lambda *args: lambda: None,
+        box = FixtureBox(box_state=BoxState(), host_guard=lambda *args: lambda: None,
             extrude_tnn=None, extrude_process_stage7_flag_when_retry_loose=False,
             extrude_process_stage7_flag=False, extrude_process_stage7_ret=None,
             extrude_process_state=None, error_tnn={},

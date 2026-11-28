@@ -38,7 +38,9 @@ class ResumeTests(unittest.TestCase):
             get_flush_velocity=lambda *a: (2, 3), get_flush_temp=lambda *a: (4, 5, 6),
             quickly_wait_heating=lambda x: self.calls.append(("heat", x)),
             Tn_Extrude=lambda *a: True, boxcfg=SimpleNamespace(Tn_extrude=8),
-            nozzle_clean=lambda: self.calls.append("clean"))
+            nozzle_clean=lambda: self.calls.append("clean"),
+            mechanics_guard=lambda *addresses, operation: lambda: None)
+        self.box.restore_source_hint = lambda tnn: setattr(self.box, "last_cmd", tnn)
         self.box.recovery = Recovery(self.box)
         self.resume = Resume(self.box)
 

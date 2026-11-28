@@ -8,10 +8,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from cfs.finishing import Finishing
 
 
+class FixtureBox(SimpleNamespace):
+    last_cmd = None
+
+    def mechanics_guard(self, *addresses, unknown_source=False):
+        checks = [self.host_guard(address) for address in addresses or (None,)]
+
+        def guard():
+            for check in checks:
+                check()
+
+        guard()
+        return guard
+
+
 class FinishingTests(unittest.TestCase):
     def test_flush_failure_still_moves_safe_and_does_not_restore_fan(self):
         calls = []
-        box = SimpleNamespace(
+        box = FixtureBox(
             host_guard=lambda *args: lambda: None,
             Tn_Extrude=lambda *a, **kw: False,
             gcode=SimpleNamespace(run_script_from_command=calls.append),
@@ -24,7 +38,7 @@ class FinishingTests(unittest.TestCase):
         for axes, expected, restores in (("xyz", True, 1), ("z", None, 0)):
             with self.subTest(axes=axes):
                 calls = []
-                box = SimpleNamespace(
+                box = FixtureBox(
                     host_guard=lambda *args: lambda: None,
                     Tn_Extrude=lambda *a, **kw: True,
                     gcode=SimpleNamespace(run_script_from_command=lambda script: None),
@@ -42,7 +56,7 @@ class FinishingTests(unittest.TestCase):
         state = BoxState()
         state.Tnn_map["T1A"] = "T1B"
         state.Tnn_map["T1B"] = "T1A"
-        box = SimpleNamespace(
+        box = FixtureBox(
             host_guard=lambda *args: lambda: None, box_state=state,
             _printer=SimpleNamespace(lookup_object=lambda name: SimpleNamespace(
                 get_gcode_flush_para=lambda: {"flush_multiplier": None,
@@ -54,7 +68,7 @@ class FinishingTests(unittest.TestCase):
 
     def test_change_flush_uses_target_temperature_only_after_success(self):
         calls = []
-        box = SimpleNamespace(
+        box = FixtureBox(
             host_guard=lambda *args: lambda: None, boxcfg=SimpleNamespace(safe_pos_y=10),
             box_state=SimpleNamespace(get_Tnn_content=lambda tnn: {"addr": 1}),
             get_flush_velocity=lambda source, target: ([90], [1]),
@@ -73,7 +87,7 @@ class FinishingTests(unittest.TestCase):
 
     def test_ending_material_delegate_preserves_context_and_return(self):
         seen = []
-        box = SimpleNamespace(runout=SimpleNamespace(is_use_ending_material_flush=
+        box = FixtureBox(runout=SimpleNamespace(is_use_ending_material_flush=
             lambda **kw: seen.append(kw) or False))
         self.assertIs(Finishing(box).is_use_ending_material_flush(err="err", vtnn="T0"), False)
         self.assertEqual(seen, [{"err": "err", "vtnn": "T0"}])
@@ -81,12 +95,14 @@ class FinishingTests(unittest.TestCase):
     def test_nozzle_clear_uses_first_nonzero_connection_bank(self):
         calls = []
         class Retraction:
-            def _calls(self, addresses):
+            def _unresolved_source_addresses(self):
+                return [1, 2]
+            def _calls(self, addresses, *, unknown_source=False):
                 return lambda fn, *a, **kw: fn(*a, **kw)
             def _masks(self, call, address):
                 calls.append(address)
                 return (0, 0) if address == 1 else (10, 1)
-        box = SimpleNamespace(
+        box = FixtureBox(
             box_state=SimpleNamespace(Tn_data={"enable": 1, "state": "connect"}),
             get_filament_sensor_detect=lambda: True, retraction=Retraction(),
             communication_set_box_mode=lambda *a, **kw: calls.append((a, kw)),
@@ -96,7 +112,7 @@ class FinishingTests(unittest.TestCase):
 
     def test_box_end_false_cut_still_runs_outer_safe_move(self):
         calls = []
-        box = SimpleNamespace(
+        box = FixtureBox(
             host_guard=lambda *args: lambda: None, last_err=None, last_cmd="T1A",
             is_use_ending_material=False,
             box_state=SimpleNamespace(Tn_data={"enable": 1},
@@ -117,7 +133,7 @@ class FinishingTests(unittest.TestCase):
         state.modify_Tn_data(1, "#112233", "color_value", "A")
         state.modify_Tn_data(1, "#AABBCC", "color_value", "B")
         seen = []
-        box = SimpleNamespace(
+        box = FixtureBox(
             host_guard=lambda *args: lambda: None, box_state=state,
             boxcfg=SimpleNamespace(Tn_extrude=30),
             print_stats=SimpleNamespace(state="standby"),
@@ -133,7 +149,7 @@ class FinishingTests(unittest.TestCase):
 
     def test_macro_failure_is_captured_and_existing_error_defers(self):
         calls = []
-        box = SimpleNamespace(
+        box = FixtureBox(
             host_guard=lambda *args: lambda: None, error=None, last_cmd="T1B",
             last_cmd_tmp="T1A", error_next_macro=[],
             box_state=SimpleNamespace(Tnn_map={"T1A": "T1A", "T1B": "T1B"}),
@@ -153,11 +169,13 @@ class FinishingTests(unittest.TestCase):
 
     def test_nozzle_clear_requires_fresh_sensor_banks(self):
         class Retraction:
-            def _calls(self, addresses):
+            def _unresolved_source_addresses(self):
+                return [1, 2]
+            def _calls(self, addresses, *, unknown_source=False):
                 return lambda fn, *a, **kw: fn(*a, **kw)
             def _masks(self, call, address):
                 return None
-        box = SimpleNamespace(
+        box = FixtureBox(
             box_state=SimpleNamespace(Tn_data={"enable": 1, "state": "connect"}),
             get_filament_sensor_detect=lambda: True, retraction=Retraction(),
         )
@@ -166,7 +184,7 @@ class FinishingTests(unittest.TestCase):
 
     def test_end_retract_failure_idles_current_source_and_clears_error(self):
         calls = []
-        box = SimpleNamespace(
+        box = FixtureBox(
             host_guard=lambda *args: lambda: None, last_err=None, last_cmd="T1A",
             is_use_ending_material=False,
             box_state=SimpleNamespace(Tn_data={"enable": 1},
@@ -181,7 +199,7 @@ class FinishingTests(unittest.TestCase):
         self.assertEqual(box.last_cmd, "T1A")
 
     def test_end_success_preserves_source_return_bookkeeping(self):
-        box = SimpleNamespace(
+        box = FixtureBox(
             host_guard=lambda *args: lambda: None, last_err=None, last_cmd="T1A",
             last_cmd_tmp=None, is_use_ending_material=False,
             box_state=SimpleNamespace(Tn_data={"enable": 1},
@@ -195,7 +213,7 @@ class FinishingTests(unittest.TestCase):
         self.assertIsNone(box.last_cmd)
 
     def test_matrix_missing_required_field_propagates(self):
-        box = SimpleNamespace(host_guard=lambda *args: lambda: None,
+        box = FixtureBox(host_guard=lambda *args: lambda: None,
             _printer=SimpleNamespace(lookup_object=lambda name: SimpleNamespace(
                 get_gcode_flush_para=lambda: {})))
         with self.assertRaises(KeyError):
@@ -203,7 +221,7 @@ class FinishingTests(unittest.TestCase):
 
     def test_missing_safe_y_fails_before_extrusion(self):
         calls = []
-        box = SimpleNamespace(host_guard=lambda *args: lambda: None,
+        box = FixtureBox(host_guard=lambda *args: lambda: None,
                               boxcfg=SimpleNamespace(safe_pos_y=None),
                               Tn_Extrude=lambda *a, **kw: calls.append("extrude"))
         with self.assertRaisesRegex(ValueError, "safe_pos_y"):
@@ -212,7 +230,7 @@ class FinishingTests(unittest.TestCase):
 
     def test_end_drains_after_z_and_ignores_normal_false(self):
         calls = []
-        box = SimpleNamespace(
+        box = FixtureBox(
             host_guard=lambda *args: lambda: None, last_err=None, last_cmd="T1A",
             is_use_ending_material=True,
             box_state=SimpleNamespace(Tn_data={"enable": 1},
@@ -238,7 +256,7 @@ class FinishingTests(unittest.TestCase):
 
     def test_change_flush_preflights_before_heating(self):
         calls = []
-        box = SimpleNamespace(host_guard=lambda *args: lambda: None,
+        box = FixtureBox(host_guard=lambda *args: lambda: None,
                               boxcfg=SimpleNamespace(safe_pos_y=None),
                               box_state=SimpleNamespace(get_Tnn_content=lambda tnn: {"addr": 1}),
                               quickly_wait_heating=lambda temp: calls.append(temp))
@@ -259,7 +277,7 @@ class FinishingTests(unittest.TestCase):
             calls.append("cut")
             epoch[0] += 1
             return True
-        box = SimpleNamespace(
+        box = FixtureBox(
             host_guard=host_guard, last_err=None, last_cmd="T1A",
             is_use_ending_material=False,
             box_state=SimpleNamespace(Tn_data={"enable": 1},
@@ -283,7 +301,7 @@ class FinishingTests(unittest.TestCase):
                 if address and captured != epoch[0]:
                     raise RuntimeError("device changed")
             return check
-        box = SimpleNamespace(
+        box = FixtureBox(
             host_guard=host_guard, last_err=None, last_cmd="T1A",
             is_use_ending_material=False,
             box_state=SimpleNamespace(Tn_data={"enable": 1},
@@ -298,7 +316,7 @@ class FinishingTests(unittest.TestCase):
 
     def test_end_late_ending_flag_runs_drain_before_cut_and_retract(self):
         calls = []
-        box = SimpleNamespace(
+        box = FixtureBox(
             host_guard=lambda *args: lambda: None, last_err=None, last_cmd="T1A",
             is_use_ending_material=False,
             box_state=SimpleNamespace(Tn_data={"enable": 1},
@@ -332,7 +350,7 @@ class FinishingTests(unittest.TestCase):
                     calls.append("heat")
                     if changed_at == "heat":
                         epochs[2] += 1
-                box = SimpleNamespace(
+                box = FixtureBox(
                     host_guard=host_guard, boxcfg=SimpleNamespace(safe_pos_y=1),
                     box_state=SimpleNamespace(get_Tnn_content=lambda tnn: {
                         "addr": {"T1A": 1, "T2A": 2}[tnn]}),
@@ -365,7 +383,7 @@ class FinishingTests(unittest.TestCase):
         def extrude(*args, **kwargs):
             epoch[0] += 1
             return True
-        box = SimpleNamespace(
+        box = FixtureBox(
             host_guard=host_guard, boxcfg=SimpleNamespace(safe_pos_y=1),
             box_state=SimpleNamespace(get_Tnn_content=lambda tnn: {"addr": 1}),
             Tn_Extrude=extrude,

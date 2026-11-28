@@ -7,6 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from cfs.box import Box
 from cfs.firmware import DeviceVersions
 from cfs.lifecycle import Lifecycle, LifecycleStopped
 from cfs.operations import OperationContext
@@ -25,13 +26,13 @@ class RunoutTests(unittest.TestCase):
             versions.update(address, b"113" + b"a" * 19)
             state.modify_Tn_data(address, "connect", "state")
         self.box = box = SimpleNamespace(
-            box_state=state, device_versions=versions, _binding_generation=1,
+            box_state=state, device_versions=versions, _binding_generation=1, _source_from_restore=False,
             last_cmd="T1A", last_cmd_tmp=None, error=None, last_err=None,
             error_tnn={"addr": None}, error_next_macro=[], move_z=None,
             is_use_ending_material=True, box_filament_err=True,
             inside_auto_refill=False, inside_extrusion_all_materials=False,
             material_auto_refill_flag=False, heart_process_enable=[True] * 4,
-            native=object(), print_stats=SimpleNamespace(state="printing"),
+            native=SimpleNamespace(is_connected=True), print_stats=SimpleNamespace(state="printing"),
             boxcfg=SimpleNamespace(Tn_extrude_velocity=[120, 90]),
             store=SimpleNamespace(material_name_lookup=lambda: lambda kind: "name"),
             toolhead=SimpleNamespace(get_position=self.get_position),
@@ -40,6 +41,8 @@ class RunoutTests(unittest.TestCase):
             _reactor=SimpleNamespace(monotonic=lambda: 10, pause=self.action("pause")))
         box.operations = OperationContext(box)
         lifecycle = SimpleNamespace(_generation=1, box=box, check=self.check,
+                                    passive=None, online=lambda address: address in (1, 2),
+                                    port_exists=lambda path: True, serial_port="synthetic-port",
                                     record_error=self.record_error,
                                     report_error=self.action("report"),
                                     schedule=self.callbacks.append)
@@ -47,6 +50,7 @@ class RunoutTests(unittest.TestCase):
             lifecycle, address, operation)
         box.lifecycle = lifecycle
         box.host_guard = lifecycle._report_guard
+        box.mechanics_guard = lambda *args, **kwargs: Box.mechanics_guard(box, *args, **kwargs)
         box.motion = SimpleNamespace(go_to_extrude_pos=self.action("tray"), z_down=self.z_down)
         for name in ("quickly_wait_heating", "record_tn_move_z", "nozzle_clean",
                      "set_cool_temp", "communication_set_box_mode",
@@ -209,6 +213,8 @@ class RunoutTests(unittest.TestCase):
         self.assertEqual(self.calls("extrude")[0][0], (80, 210))
 
     def test_drain_queries_connected_addresses_before_exact_false_tail(self):
+        self.box.device_versions.set_family(4, "cfs0")
+        self.box.device_versions.update(4, b"113" + b"b" * 19)
         self.results["connected"] = [False, True, False, True]
         self.results["extrude"] = False
         self.assertIs(self.runout.extrusion_all_materials(), False)

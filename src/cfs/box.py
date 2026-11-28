@@ -27,10 +27,10 @@ from .runout import Runout
 from .recovery import Recovery
 from .resume import Resume
 from .errors import format_error
-from .lifecycle import Lifecycle
+from .lifecycle import Lifecycle, LifecycleStopped, MechanicalAdmissionError
 from .motion import Motion
 from .native import NativeSerial, Request, UnsupportedRequest, build_request, diagnostic_request, slot_mask
-from .operations import MaterialTrial, OperationContext, PreloadTrial
+from .operations import MaterialTrial, OperationCancelled, OperationContext, PreloadTrial
 from .print_trial import PrintTrial
 from .protocol import DecodeContext, decode_reply, observe_early_state, validate_early_read_reply
 from .state import BoxState
@@ -144,6 +144,65 @@ class Box:
         guard = self.lifecycle._report_guard(address)
         guard()
         return guard
+
+    @property
+    def last_cmd(self):
+        return self._last_cmd
+
+    @last_cmd.setter
+    def last_cmd(self, tnn):
+        self._last_cmd = tnn
+        self._source_from_restore = False
+
+    def restore_source_hint(self, tnn):
+        """Retain a persisted tool hint without asserting live attribution."""
+        self._last_cmd = tnn
+        self._source_from_restore = True
+
+    def mechanics_guard(self, *addresses, unknown_source=False, operation=True, check_source_hint=True):
+        """Require live device attribution before effects and after cooperative calls."""
+        lifecycle = self.lifecycle
+        if lifecycle is None:
+            raise RuntimeError("the CFS host lifecycle is not ready")
+        lifecycle.check()
+        def online_addresses():
+            return tuple(address for address in range(1, 5) if lifecycle.online(address))
+
+        def source_is_unresolved():
+            return unknown_source or (check_source_hint and self._source_from_restore)
+
+        unresolved = source_is_unresolved()
+        source_candidates = online_addresses() if unresolved and not lifecycle.passive else ()
+        addresses = tuple(dict.fromkeys((*addresses, *source_candidates)))
+        if lifecycle.passive:
+            guards = [self.host_guard(address) for address in addresses or (None,)]
+        else:
+            guards = [lifecycle._report_guard(address, operation=operation)
+                      for address in addresses or (None,)]
+
+        def check():
+            for guard in guards:
+                guard()
+            if (unresolved or source_is_unresolved()) and self.device_versions.has_unresolved_early_source():
+                raise MechanicalAdmissionError("early CFS firmware cannot be ruled out as the filament source")
+            if lifecycle.passive:
+                return
+            if ((not unresolved and source_is_unresolved())
+                    or (unresolved and online_addresses() != source_candidates)):
+                raise MechanicalAdmissionError("CFS source candidates changed during the operation")
+            for address in addresses:
+                if self.device_versions.observation_only(address):
+                    raise MechanicalAdmissionError("early CFS firmware does not support host actions")
+                if (self.native is None or not self.native.is_connected
+                        or not lifecycle.port_exists(lifecycle.serial_port)
+                        or not lifecycle.online(address)
+                        or self.box_state.get_Tn_data(address, "state") != "connect"):
+                    raise MechanicalAdmissionError("CFS address %d is disconnected" % address)
+                if self.device_versions.profile(address) is None:
+                    raise MechanicalAdmissionError("No confirmed supported CFS identity at address %d" % address)
+
+        check()
+        return check
 
     def get_filament_sensor_detect(self):
         guard = self.host_guard()
@@ -324,24 +383,34 @@ class Box:
     def make_material_loose(self):
         return self.feeding.make_material_loose()
 
-    def box_extrude_material(self, tnn):
+    def box_extrude_material(self, tnn, *, source=None):
         if tnn is not None:
             self.motion._positions("safe_pos_y")
             if self.boxcfg.version != 1:
                 raise UnsupportedRequest("staged loading requires the supported box encoding 1")
-        return self.loading.box_extrude_material(tnn)
+        return self.loading.box_extrude_material(tnn, source=source)
 
     def box_retrude_material(self, report_error=True):
         return self.retraction.box_retrude_material(report_error)
 
+    def _filament_guard(self, tnn=None):
+        source = self.last_cmd
+        if source is None and self.operations.active:
+            source = self.operations.source
+        addresses = [self.box_state.get_Tnn_content(tool)["addr"]
+                     for tool in (source, tnn) if tool is not None]
+        if self.operations.active:
+            addresses.append(self.operations.address)
+        return self.mechanics_guard(*addresses, unknown_source=source is None)
+
     def move_to_cut(self, report_error=True):
-        return self.cutter.move_to_cut(report_error)
+        return self.cutter.move_to_cut(report_error, check=self._filament_guard())
 
     def go_to_extrude_pos(self):
         return self.motion.go_to_extrude_pos()
 
-    def Tn_action(self, vtnn):
-        return self.toolchange.Tn_action(vtnn)
+    def Tn_action(self, vtnn, *, resume_refill=True):
+        return self.toolchange.Tn_action(vtnn, resume_refill=resume_refill)
 
     def extruder_extrude(self, tnn):
         return self.loading.extruder_extrude(tnn)
@@ -389,7 +458,7 @@ class Box:
         return self.resume.power_loss_restore()
 
     def startup_refresh(self, address):
-        guard = self.host_guard(address)
+        guard = self.mechanics_guard(address, check_source_hint=False)
         self.communication_set_pre_loading(address, 2)
         guard()
         for command in ("GET_RFID", "GET_REMAIN_LEN"):
@@ -397,7 +466,7 @@ class Box:
             guard()
 
     def check_and_extrude(self, extrude, velocity, wait=True):
-        guard = self.host_guard()
+        guard = self._filament_guard()
         if self.box_state.extrude_err:
             return False
         for command in ("G91", "G0 E%.2f F%.2f" % (extrude, velocity), "G90"):
@@ -483,6 +552,8 @@ class Box:
                 def handler(gcmd, name=name, action=action):
                     try:
                         return action(gcmd)
+                    except (MechanicalAdmissionError, LifecycleStopped, OperationCancelled) as error:
+                        raise gcmd.error("cfs: %s: %s" % (name, error)) from error
                     except (OSError, ValueError, RuntimeError) as error:
                         if not getattr(getattr(self, "virtual_sdcard", None), "cmd_from_sd", False):
                             raise
@@ -554,7 +625,10 @@ class Box:
             if from_sd:
                 job = getattr(sd, "current_file", None)
                 next_position = getattr(sd, "next_file_position", None)
-            result = self.Tn_action(logical)
+            try:
+                result = self.Tn_action(logical)
+            except (MechanicalAdmissionError, LifecycleStopped, OperationCancelled) as error:
+                raise gcmd.error("cfs: could not select tool %s: %s" % (name, error)) from error
             if result is False and from_sd:
                 # A retained recovery pause owns the next step. Otherwise an
                 # SD tool selection failure must stop before model extrusion.
@@ -609,13 +683,16 @@ class Box:
         self.error_next_macro.append(gcmd.get_commandline())
 
     def cmd_retrude_material_with_tnn(self, gcmd):
-        self.retraction.retrude_material_with_tnn(gcmd.get_command_parameters().get("TNN"))
+        tool = gcmd.get_command_parameters().get("TNN")
+        if tool is not None and tool not in self.box_state.Tnn_content:
+            raise gcmd.error("cfs: invalid physical tool %s" % tool)
+        self.retraction.retrude_material_with_tnn(tool)
 
     def cmd_cut_state(self, gcmd):
         self.cut_sensor.state()
 
     def cmd_move_to_cut(self, gcmd):
-        self.cutter.move_to_cut()
+        self.move_to_cut()
 
     def cmd_nozzle_clean(self, gcmd):
         self.nozzle_clean()
@@ -630,12 +707,12 @@ class Box:
         self.cutter.hall_test()
 
     def cmd_cut_material(self, gcmd):
-        guard = self.host_guard()
         if self.if_in_resume():
             logging.warning("In resume, can not cut material now")
             return
+        guard = self._filament_guard()
         guard()
-        result = self.cutter.cut_material()
+        result = self.cutter.cut_material(check=guard)
         guard()
         if not result:
             self.lifecycle.record_error("macro_cut_err", {})
@@ -977,10 +1054,9 @@ class Box:
                         raise ValueError("unknown first G-code tool %s" % first)
                     slot = self.box_state.resolve_tool(first)
                     address = self.box_state.get_Tnn_content(slot)["addr"]
-                    if not (self.native.is_connected and self.lifecycle.online(address)
-                            and self.box_state.get_Tn_data(address, "state") == "connect"):
-                        raise RuntimeError("first tool %s maps to disconnected CFS slot %s" % (first, slot))
-                    self.device_versions.require_supported(address)
+                    source = self.box_state.Tnn_content.get(self.last_cmd)
+                    addresses = (address, source["addr"]) if source is not None else (address,)
+                    self.mechanics_guard(*addresses, unknown_source=source is None)
                 return
             return self.print_trial.start_guard(gcmd)
         except (OSError, ValueError, RuntimeError, AttributeError, KeyError) as error:

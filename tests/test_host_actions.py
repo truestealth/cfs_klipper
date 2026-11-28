@@ -191,6 +191,7 @@ class HostActionTests(unittest.TestCase):
 
     def test_registered_configured_extrusion_and_raw_error_flag(self):
         self.make_box(Tn_extrude=12)
+        self.lifecycle.address_table[0].online = 0
         self.ready()
         self.assertIsNone(self.command("BOX_TN_EXTRUDE"))
         self.assertEqual(self.gcode.scripts, ["G91", "G91", "G0 E12.00 F360.00",
@@ -201,8 +202,24 @@ class HostActionTests(unittest.TestCase):
         self.assertEqual(self.gcode.scripts, ["G91"])
         self.assertFalse(self.box.gcode_move.absolute_coord)
 
+    def test_registered_extrusion_stops_before_e_move_on_cooperative_source_loss(self):
+        self.make_box(Tn_extrude=12)
+        self.ready(identify=True)
+        self.box.last_cmd = "T1A"
+        self.gcode.scripts.clear()
+
+        def disconnect_at_nested_extrusion(script):
+            if script == "G91" and self.gcode.scripts.count("G91") == 2:
+                self.lifecycle.address_table[0].online = 0
+
+        self.gcode.on_script = disconnect_at_nested_extrusion
+        with self.assertRaisesRegex(CommandError, "address 1 is disconnected"):
+            self.command("BOX_TN_EXTRUDE")
+        self.assertFalse(any("G0 E" in script for script in self.gcode.scripts))
+
     def test_standalone_flush_keeps_negative_default_and_restores_coordinate_mode(self):
         self.make_box()
+        self.lifecycle.address_table[0].online = 0
         self.ready()
         self.assertIsNone(self.command("BOX_MATERIAL_FLUSH"))
         self.assertIn("G0 E-60.00 F360.00", self.gcode.scripts)
@@ -224,6 +241,7 @@ class HostActionTests(unittest.TestCase):
             self.gcode.run_script_from_command("M109 S215")
             return self.gcode.commands["BOX_MATERIAL_FLUSH_99"](gcmd)
         self.gcode.register_command("BOX_MATERIAL_FLUSH", wrapper)
+        self.lifecycle.address_table[0].online = 0
         self.ready()
         self.assertIsNone(self.command("BOX_MATERIAL_FLUSH", LEN="5", VELOCITY="90", TEMP="215", PERCENT="2"))
         self.assertEqual(self.gcode.scripts[0], "M109 S215")
@@ -232,6 +250,7 @@ class HostActionTests(unittest.TestCase):
 
     def test_fan_context_is_shared_with_cut_and_restored_once(self):
         self.make_box()
+        self.lifecycle.address_table[0].online = 0
         self.ready()
         self.command("BOX_SAVE_FAN")
         self.assertEqual(self.box.motion.fan0_last_value, 63.75)
@@ -247,6 +266,7 @@ class HostActionTests(unittest.TestCase):
 
     def test_failed_cut_records_macro_context_with_real_shared_reporter(self):
         self.make_box(switch="synthetic_pin")
+        self.lifecycle.address_table[0].online = 0
         self.ready()
         self.assertIsNone(self.command("BOX_CUT_MATERIAL"))
         self.assertEqual(self.box.error, "macro_cut_err")
@@ -329,6 +349,7 @@ class HostActionTests(unittest.TestCase):
 
     def test_heating_wait_cannot_continue_after_shutdown_and_ready(self):
         self.make_box()
+        self.lifecycle.address_table[0].online = 0
         self.ready()
         self.printer.heater.smoothed_temp = 20
         def restart():

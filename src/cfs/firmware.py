@@ -82,6 +82,7 @@ class DeviceVersions:
         }
         self._identities = {}
         self._last_identities = {}
+        self._early_source_serials = set()
         self._raw_replies = {}
         self._generations = {}
 
@@ -113,6 +114,7 @@ class DeviceVersions:
         if self._families.get(address) != family:
             self._families[address] = family
             self._advance(address)
+            self._remember_early_source(address)
 
     def profile(self, address) -> Optional[FirmwareProfile]:
         address = _address(address)
@@ -135,6 +137,36 @@ class DeviceVersions:
 
     def has_observation_only(self):
         return any(self.observation_only(address) for address in self._identities)
+
+    def has_unresolved_early_source(self):
+        return bool(self._early_source_serials)
+
+    def confirmed_early_source_addresses(self):
+        """Locate every remembered serial on a presently supported device."""
+        serials = {serial for _, serial in self._early_source_serials}
+        addresses = [self._confirmed_address(serial) for serial in serials]
+        if None not in addresses:
+            return sorted(addresses)
+
+    def _confirmed_address(self, serial):
+        matches = [address for address, identity in self._identities.items() if identity.sn == serial]
+        if len(matches) == 1 and self.profile(matches[0]) is not None:
+            return matches[0]
+
+    def _remember_early_source(self, address):
+        # Losing or replacing the MCU identity cannot clear filament from the path.
+        # A replacement with early digits is a possible source even before its family is known.
+        identity = self.get(address)
+        if (self._families.get(address) in (None, "cfs0") and identity is not None
+                and identity.version in _OBSERVATION_ONLY_VERSIONS):
+            self._early_source_serials.add((address, identity.sn))
+
+    def clear_verified_early_source(self, address):
+        identity = self.get(address)
+        if identity is not None and self._confirmed_address(identity.sn) == address:
+            self._early_source_serials = {
+                candidate for candidate in self._early_source_serials if candidate[1] != identity.sn
+            }
 
     def update(self, address, data, raw_reply=None):
         """Accept an identity payload, invalidating old selection on malformed data.
@@ -161,4 +193,5 @@ class DeviceVersions:
             self._advance(address)
         self._identities[address] = identity
         self._last_identities[address] = identity
+        self._remember_early_source(address)
         return identity

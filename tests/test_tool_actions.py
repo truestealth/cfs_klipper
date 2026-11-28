@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from cfs.lifecycle import LifecycleStopped
 from cfs.operations import OperationCancelled
 import test_phase_actions
+from test_box_data import CommandError
 from test_native import reply
 
 
@@ -125,20 +126,33 @@ class ToolActionTests(unittest.TestCase):
         self.assertIn({"tn_cur_tnn": "T1A"}, [kwargs for args, kwargs in self.printer.records])
 
     def test_known_source_to_another_box_uses_each_firmware_profile(self):
-        self.make_box()
-        self.second_box()
-        self.box.last_cmd = "T1A"
-        self.masks[1] = (1, 1)
-        self.fixture.set_head(True)
-        self.clear_head_after_cut = True
-        self.command("T5")
-        self.assertEqual(self.box.last_cmd, "T2B")
-        self.assertEqual(self.box.t_command, "T5")
-        self.assertEqual(self.box.device_versions.profile(1).version, "1.1.3")
-        self.assertEqual(self.box.device_versions.profile(2).version, "1.5.2")
-        self.assertIn((1, 0x11, b"\x01\x01"), self.native.commands())
-        self.assertIn((2, 0x04, b"\x02\x00"), self.native.commands())
-        self.assertTrue(all(address == 2 for address, cmd, _ in self.native.commands() if cmd == 0x0E))
+        for source in ("live", "restored", "live with early sibling"):
+            with self.subTest(source=source):
+                self.make_box()
+                self.second_box()
+                if source == "restored":
+                    self.assertTrue(self.box.store.update("last_cmd", last_cmd="T1A"))
+                    self.command("BOX_POWER_LOSS_RESTORE")
+                else:
+                    self.box.last_cmd = "T1A"
+                if source == "live with early sibling":
+                    self.versions[3] = b"112"
+                    self.box.device_versions.set_family(3, "cfs0")
+                    self.lifecycle.address_table[2].online = 1
+                    self.lifecycle.get_connect_state()
+                    self.native.calls.clear()
+                self.masks[1] = (1, 1)
+                self.fixture.set_head(True)
+                self.clear_head_after_cut = True
+                self.command("T5")
+                self.assertEqual(self.box.last_cmd, "T2B")
+                self.assertEqual(self.box.t_command, "T5")
+                self.assertEqual(self.box.device_versions.profile(1).version, "1.1.3")
+                self.assertEqual(self.box.device_versions.profile(2).version, "1.5.2")
+                self.assertIn((1, 0x11, b"\x01\x01"), self.native.commands())
+                self.assertIn((2, 0x04, b"\x02\x00"), self.native.commands())
+                self.assertTrue(all(address in (1, 2) for address, _, _ in self.native.commands()))
+                self.assertTrue(all(address == 2 for address, cmd, _ in self.native.commands() if cmd == 0x0E))
 
     def test_alias_of_same_source_skips_cut_unload_and_load(self):
         self.make_box()
@@ -247,8 +261,9 @@ class ToolActionTests(unittest.TestCase):
                 self.replace_device(1)
                 self.fixture.set_head(False)
         self.gcode.on_script = replace
-        with self.assertRaises(LifecycleStopped):
+        with self.assertRaisesRegex(CommandError, "context changed") as raised:
             self.command("BOX_END")
+        self.assertIsInstance(raised.exception.__cause__, LifecycleStopped)
         self.assertFalse(any(cmd == 0x11 for _, cmd, _ in self.native.commands()))
         self.assertEqual(self.box.last_cmd, "T1A")
 
@@ -260,8 +275,9 @@ class ToolActionTests(unittest.TestCase):
             if script == "M104 S220":
                 self.replace_device(1)
         self.gcode.on_script = replace
-        with self.assertRaises(LifecycleStopped):
+        with self.assertRaisesRegex(CommandError, "context changed") as raised:
             self.command("BOX_MATERIAL_CHANGE_FLUSH", LAST_TNN="T1B", TNN="T1A")
+        self.assertIsInstance(raised.exception.__cause__, LifecycleStopped)
         self.assertEqual(self.gcode.scripts, ["M104 S220"])
         self.assertEqual(self.native.calls, [])
 
@@ -305,8 +321,9 @@ class ToolActionTests(unittest.TestCase):
         self.box.last_cmd = "T1A"
         self.fixture.set_head(False)
         self.on_native = lambda address, command, data: self.box.invalidate_device(1) if (address, command, data[1:] if data else b"") == (2, 0x10, b"\x04\x00") else None
-        with self.assertRaises((OperationCancelled, LifecycleStopped)):
+        with self.assertRaisesRegex(CommandError, "context changed") as raised:
             self.command("T5")
+        self.assertIsInstance(raised.exception.__cause__, (OperationCancelled, LifecycleStopped))
         stages = [data[1] for address, cmd, data in self.native.commands() if address == 2 and cmd == 0x10]
         self.assertEqual(stages, [0, 4, 6])
         self.assertIsNone(self.box.last_cmd)

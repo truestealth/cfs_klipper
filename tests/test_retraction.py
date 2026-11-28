@@ -19,6 +19,7 @@ class Fixture:
     def __init__(self, source="T2C", heads=(False, False)):
         self.box_state = BoxState()
         self.device_versions = DeviceVersions()
+        self._source_from_restore = False
         self.boxcfg = SimpleNamespace(Tn_retrude=23, Tn_retrude_velocity=[420], Tn_extrude_temp=231)
         self.last_cmd, self.last_cmd_tmp = source, "old"
         self.error, self.error_tnn = None, {}
@@ -50,6 +51,19 @@ class Fixture:
                 raise RuntimeError("stale lifecycle")
         guard()
         return guard
+
+    def mechanics_guard(self, *addresses, unknown_source=False, check_source_hint=True):
+        guards = [self.host_guard(address) for address in addresses or (None,)]
+
+        def guard():
+            for check in guards:
+                check()
+
+        guard()
+        return guard
+
+    def has_actual_head_sensor(self):
+        return True
 
     def get_filament_sensor_detect(self):
         if self.heads:
@@ -393,11 +407,11 @@ class RetractionTests(unittest.TestCase):
                          [("retract", 1, "0", "MATERIAL", True), ("retract", 4, "0", "MATERIAL", True)])
         self.assertFalse(any(e[:3] == ("wire", 1, 7) for e in box.events))
 
-    def test_with_tnn_invalid_source_fails_after_original_initial_motion(self):
+    def test_with_tnn_invalid_source_fails_before_motion(self):
         box = Fixture(heads=(False,))
         with self.assertRaises(KeyError):
             Retraction(box).retrude_material_with_tnn("invalid")
-        self.assertEqual(box.events, [("position",), ("head", False)])
+        self.assertEqual(box.events, [])
         self.assertEqual(box.last_cmd, "T2C")
 
 

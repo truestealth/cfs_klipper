@@ -3,18 +3,22 @@
 from math import isfinite
 
 from .firmware import BASELINE_VERSION
-from .native import build_request
+from .native import FrameError, build_request
 
 
 class Retraction:
     def __init__(self, box):
         self.box = box
 
-    def _calls(self, addresses):
+    def _calls(self, addresses, *, unknown_source=None, check_source_hint=True):
         # Keep every sampled device generation, including earlier addresses in
         # an inferred-source scan, through all subsequent cooperative effects.
-        guards = [self.box.host_guard()]
-        guards.extend(self.box.host_guard(address) for address in addresses)
+        if unknown_source is None:
+            guards = [self.box.host_guard()]
+            guards.extend(self.box.host_guard(address) for address in addresses)
+        else:
+            guards = [self.box.mechanics_guard(*addresses, unknown_source=unknown_source,
+                                              check_source_hint=check_source_hint)]
 
         def call(function, *args, **kwargs):
             for guard in guards:
@@ -26,10 +30,33 @@ class Retraction:
         return call
 
     def _unresolved_source_addresses(self):
-        if self.box.device_versions.has_observation_only():
-            raise RuntimeError("early CFS firmware cannot be ruled out as the filament source")
         return [address for address in range(1, 5)
                 if self.box.box_state.get_Tn_data(address, "state") == "connect"]
+
+    def _verify_returned_early_sources(self):
+        box = self.box
+        if (getattr(box.lifecycle, "passive", None) is not False
+                or not box.device_versions.has_unresolved_early_source()
+                or not box.has_actual_head_sensor()):
+            return
+        addresses = box.device_versions.confirmed_early_source_addresses()
+        if not addresses:
+            return
+        call = self._calls(addresses, unknown_source=False, check_source_hint=False)
+
+        def sample(call, address, command, data=b"", width=1, index=0):
+            # Clearance cannot dispatch the fault or slot-event effects of a normal read.
+            request = build_request(address, command, data, timeout=2)
+            try:
+                frame = call(box.native.exchange, request, retries_en=False,
+                             retry_errors=False, check_context=lambda: call(lambda: None))
+            except (FrameError, OSError):
+                return None
+            if frame is not None and frame.status == 0 and len(frame.data) == width:
+                return frame.data[index]
+
+        for address in addresses:
+            self.path_cleared(call, address, sample=sample)
 
     def _send(self, call, address, command, data=b""):
         return call(self.box.send_native, build_request(address, command, data))
@@ -102,13 +129,14 @@ class Retraction:
 
     def box_retrude_material(self, report_error=True):
         box = self.box
-        guard = box.host_guard()
+        if box.last_cmd is None or box._source_from_restore:
+            self._verify_returned_early_sources()
         if box.last_cmd is not None:
             content = box.box_state.get_Tnn_content(box.last_cmd)
-            guard()
-            return self._known(self._calls([content["addr"]]), content, report_error)
+            call = self._calls([content["addr"]], unknown_source=False)
+            return self._known(call, content, report_error)
         addresses = self._unresolved_source_addresses()
-        call = self._calls(addresses)
+        call = self._calls(addresses, unknown_source=True)
         if call(box.get_filament_sensor_detect):
             return self._unknown_head(call, addresses, report_error)
         for address in addresses:
@@ -302,14 +330,20 @@ class Retraction:
         box.last_cmd = None
         return True
 
-    def path_cleared(self, call, address):
+    def path_cleared(self, call, address, *, sample=None):
         """Require fresh idle, connection, buffer and head observations."""
-        profile = self.box.device_versions.require_supported(address)
-        mode = self._sample(call, address, "GET_BOX_STATE", width=profile.state_data_length, index=3)
-        connections = self._sample(call, address, "GET_FILAMENT_SENSOR_STATE", b"\x01")
-        buffer = self._sample(call, address, "GET_BUFFER_STATE")
-        return (mode == 0 and connections == 0 and buffer == 2
-                and call(self.box.get_filament_sensor_detect) is False)
+        box = self.box
+        profile = box.device_versions.require_supported(address)
+        if sample is None:
+            sample = self._sample
+        mode = sample(call, address, "GET_BOX_STATE", width=profile.state_data_length, index=3)
+        connections = sample(call, address, "GET_FILAMENT_SENSOR_STATE", b"\x01")
+        buffer = sample(call, address, "GET_BUFFER_STATE")
+        cleared = (mode == 0 and connections == 0 and buffer == 2
+                   and call(box.get_filament_sensor_detect) is False)
+        if cleared and box.has_actual_head_sensor():
+            box.device_versions.clear_verified_early_source(address)
+        return cleared
 
     def _withdraw_scales(self, call):
         box = self.box
@@ -326,9 +360,17 @@ class Retraction:
         result. This is command compatibility, never evidence of a clear path.
         """
         box, cfg = self.box, self.box.boxcfg
-        content = box.box_state.Tnn_content.get(tnn) if isinstance(tnn, str) else None
-        addresses = [content["addr"]] if content is not None else self._unresolved_source_addresses()
-        call = self._calls(addresses)
+        content = box.box_state.get_Tnn_content(tnn) if tnn is not None else None
+        source = box.box_state.Tnn_content.get(box.last_cmd)
+        if source is None or box._source_from_restore:
+            self._verify_returned_early_sources()
+        if content is not None:
+            addresses = [content["addr"]]
+            if source is not None:
+                addresses.append(source["addr"])
+        else:
+            addresses = self._unresolved_source_addresses()
+        call = self._calls(addresses, unknown_source=source is None or content is None)
         call(box.motion.go_to_extrude_pos)
         if call(box.get_filament_sensor_detect):
             call(box.Tn_Extrude, cfg.Tn_retrude, cfg.Tn_retrude_velocity, cfg.Tn_extrude_temp)

@@ -95,15 +95,9 @@ class Finishing:
 
     def material_change_flush(self, last_tnn, tnn, error_report=True):
         box = self.box
-        guards = [box.host_guard()]
-        for tool in (last_tnn, tnn):
-            if tool is not None:
-                address = box.box_state.get_Tnn_content(tool)["addr"]
-                guards.append(box.host_guard(address))
-
-        def guard():
-            for check in guards:
-                check()
+        addresses = [box.box_state.get_Tnn_content(tool)["addr"]
+                     for tool in (last_tnn, tnn, box.last_cmd) if tool is not None]
+        guard = box.mechanics_guard(*addresses, unknown_source=box.last_cmd is None)
 
         if getattr(box.boxcfg, "safe_pos_y", None) is None:
             raise ValueError("CFS positions not configured: safe_pos_y")
@@ -165,10 +159,11 @@ class Finishing:
         if (not box.box_state.Tn_data["enable"]
                 or box.box_state.Tn_data["state"] != "connect"):
             return
-        call = box.retraction._calls(range(1, 5))
+        addresses = box.retraction._unresolved_source_addresses()
+        call = box.retraction._calls(addresses, unknown_source=True)
         if not call(box.get_filament_sensor_detect):
             return
-        for address in range(1, 5):
+        for address in addresses:
             masks = box.retraction._masks(call, address)
             if masks is None:
                 raise RuntimeError("fresh ordinary filament-sensor observations required")
@@ -183,9 +178,10 @@ class Finishing:
         guard = box.host_guard()
         if box.last_err:
             return
-        if box.box_state.Tn_data["enable"] != 0 and box.last_cmd is not None:
-            address = box.box_state.get_Tnn_content(box.last_cmd)["addr"]
-            guard = box.host_guard(address)
+        if box.box_state.Tn_data["enable"] != 0:
+            source = box.box_state.get_Tnn_content(box.last_cmd) if box.last_cmd is not None else None
+            addresses = (source["addr"],) if source is not None else ()
+            guard = box.mechanics_guard(*addresses, unknown_source=source is None)
         box.motion.z_down(distance=0.8)
         guard()
         if box.box_state.Tn_data["enable"] == 0:
@@ -230,10 +226,12 @@ class Finishing:
         # Every normal command tail goes to safe XY, so a configuration that
         # cannot complete that tail must fail before Z, drain or runout changes.
         box.motion._positions("safe_pos_y", "clean_right_pos_x")
-        address = None
-        if not box.last_err and box.box_state.Tn_data["enable"] != 0 and box.last_cmd is not None:
-            address = box.box_state.get_Tnn_content(box.last_cmd)["addr"]
-        guard = box.host_guard(address)
+        if not box.last_err and box.box_state.Tn_data["enable"] != 0:
+            source = box.box_state.get_Tnn_content(box.last_cmd) if box.last_cmd is not None else None
+            addresses = (source["addr"],) if source is not None else ()
+            guard = box.mechanics_guard(*addresses, unknown_source=source is None)
+        else:
+            guard = box.host_guard()
         result = self.box_end()
         guard()
         trial = getattr(box, "print_trial", None)

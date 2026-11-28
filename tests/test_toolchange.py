@@ -7,8 +7,9 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from cfs.box import Box
 from cfs.firmware import DeviceVersions
-from cfs.lifecycle import Lifecycle, LifecycleStopped
+from cfs.lifecycle import Lifecycle, LifecycleStopped, MechanicalAdmissionError
 from cfs.operations import OperationContext, OperationCancelled
 from cfs.state import BoxState
 from cfs.toolchange import ToolChange
@@ -26,7 +27,7 @@ class ToolChangeTests(unittest.TestCase):
             versions.update(address, b"113" + b"a" * 19)
         self.heater = SimpleNamespace(can_extrude=True)
         self.box = box = SimpleNamespace(
-            box_state=state, device_versions=versions, native=object(),
+            box_state=state, device_versions=versions, native=SimpleNamespace(is_connected=True), _source_from_restore=False,
             _binding_generation=1, last_cmd="T1A", last_cmd_tmp=None,
             error=None, error_tnn={}, last_err=None, move_z=None,
             is_use_ending_material=False,
@@ -37,10 +38,13 @@ class ToolChangeTests(unittest.TestCase):
             gcode=SimpleNamespace(run_script_from_command=self.action("gcode")),
             _reactor=SimpleNamespace(monotonic=lambda: 10, pause=self.action("pause")))
         box.operations = OperationContext(box)
-        lifecycle = SimpleNamespace(_generation=1, box=box, check=lambda generation: None,
+        lifecycle = SimpleNamespace(_generation=1, box=box, check=lambda generation=None: None, passive=None,
+                                    online=lambda address: address in (1, 2),
+                                    port_exists=lambda path: True, serial_port="synthetic-port",
                                     record_error=self.record_error)
         box.lifecycle = lifecycle
-        box.host_guard = lambda address=None: Lifecycle._report_guard(lifecycle, address)
+        lifecycle._report_guard = lambda address=None, **kwargs: Lifecycle._report_guard(lifecycle, address, **kwargs)
+        box.mechanics_guard = lambda *args, **kwargs: Box.mechanics_guard(box, *args, **kwargs)
         box.motion = SimpleNamespace(**{name: self.action(name) for name in (
             "go_to_extrude_pos", "move_to_safe_pos", "save_printer_accel",
             "close_model_fan", "restore_fan", "restore_printer_accel")})
@@ -100,15 +104,16 @@ class ToolChangeTests(unittest.TestCase):
         self.assertIs(self.change.Tn_action("bad"), False)
         self.assertEqual(self.events, [])
 
-    def test_requested_logical_tool_is_recorded_before_mapping_validation(self):
+    def test_invalid_logical_tool_stops_before_recording_request(self):
         with self.assertRaises(KeyError):
             self.change.Tn_action("missing")
-        self.assertEqual(self.names(), ["record_tn_cur_tnn", "tower"])
+        self.assertEqual(self.names(), [])
         self.assertFalse(self.box.operations.active)
 
-    def test_target_disconnection_retains_request_but_stops_motion(self):
-        self.assertIs(self.change.Tn_action("T4D"), False)
-        self.assertEqual(self.names(), ["record_tn_cur_tnn", "tower"])
+    def test_target_disconnection_stops_before_recording_request(self):
+        with self.assertRaises(MechanicalAdmissionError):
+            self.change.Tn_action("T4D")
+        self.assertEqual(self.names(), [])
 
     def test_remapping_is_applied_once(self):
         self.box.box_state.Tnn_map.update(T1B="T2C", T2C="T2D")
@@ -292,12 +297,12 @@ class ToolChangeTests(unittest.TestCase):
                 self.assertFalse(self.box.operations.active)
 
     def test_failed_guard_acquisition_releases_new_operation(self):
-        original = self.box.host_guard
-        def guard(address=None):
+        original = self.box.mechanics_guard
+        def guard(*addresses, **kwargs):
             if self.box.operations.active:
                 raise RuntimeError("binding unavailable")
-            return original(address)
-        self.box.host_guard = guard
+            return original(*addresses, **kwargs)
+        self.box.mechanics_guard = guard
         with self.assertRaisesRegex(RuntimeError, "binding unavailable"):
             self.change.Tn_action("T1B")
         self.assertFalse(self.box.operations.active)

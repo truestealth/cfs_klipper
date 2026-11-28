@@ -14,6 +14,10 @@ class LifecycleStopped(RuntimeError):
     """A cooperative callback no longer belongs to the current lifecycle."""
 
 
+class MechanicalAdmissionError(RuntimeError):
+    """The live CFS context cannot safely own a mechanical action."""
+
+
 class Lifecycle:
     def __init__(self, box, printer, families=None, address_table=None,
                  port_exists=os.path.exists, current_dispatch=None,

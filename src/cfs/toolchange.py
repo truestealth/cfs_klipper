@@ -5,7 +5,7 @@ class ToolChange:
     def __init__(self, box):
         self.box = box
 
-    def Tn_action(self, vtnn):
+    def Tn_action(self, vtnn, *, resume_refill=True):
         """Select a mapped physical tool, retaining phase-specific failure tails.
 
         Only operation ownership is released unconditionally. Fan, Z and motion
@@ -17,19 +17,16 @@ class ToolChange:
             return True
         if state.get_Tn_data(0, uppart="state") != "connect":
             return False
-        target = state.get_Tnn_map().get(vtnn)
-        for tool in (target, box.last_cmd):
-            content = state.Tnn_content.get(tool)
-            if content is not None and box.device_versions.observation_only(content["addr"]):
-                return False
-        if (target in state.Tnn_content and box.last_cmd is None
-                and box.device_versions.has_observation_only()):
-            return False
-        guards = [box.host_guard()]
+        source = box.last_cmd
+        target = state.get_Tnn_map()[vtnn]
+        content = state.get_Tnn_content(target)
+        address, slot = content["addr"], content["num"]
+        old_content = state.get_Tnn_content(source) if source is not None else None
+        addresses = (address, old_content["addr"]) if old_content is not None else (address,)
+        check = box.mechanics_guard(*addresses, unknown_source=source is None)
 
         def guard():
-            for check in guards:
-                check()
+            check()
 
         def call(function, *args, **kwargs):
             guard()
@@ -51,13 +48,6 @@ class ToolChange:
             call(printing.prepare_change, vtnn)
         call(box.record_tn_cur_tnn, vtnn)
         tower = call(box.get_purge_in_prime_tower)
-        source = box.last_cmd
-        target = state.get_Tnn_map()[vtnn]
-        content = state.get_Tnn_content(target)
-        address, slot = content["addr"], content["num"]
-        if state.get_Tn_data(address, "state") != "connect":
-            return False
-        old_content = state.get_Tnn_content(source) if source else None
         box.operations.begin(source, target, address)
         serial = box.operations._serial
 
@@ -73,9 +63,7 @@ class ToolChange:
             return False
 
         try:
-            guards = [box.host_guard(address)]
-            if old_content:
-                guards.append(box.host_guard(old_content["addr"]))
+            check = box.mechanics_guard(*addresses, unknown_source=source is None)
             if old_content == content and box.error in (None, "filament_err"):
                 if box.box_state.is_continue_print and call(box.get_filament_sensor_detect) is True:
                     call(box.motion._positions, "safe_pos_y")
@@ -175,7 +163,8 @@ class ToolChange:
             run("M400")
             if box.material_auto_refill_flag:
                 box.material_auto_refill_flag = False
-                run("RESUME")
+                if resume_refill:
+                    run("RESUME")
             return True
         finally:
             if box.operations.active and box.operations._serial == serial:

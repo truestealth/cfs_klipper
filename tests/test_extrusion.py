@@ -10,6 +10,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from cfs.extrusion import Extrusion
 
 
+class FixtureBox(SimpleNamespace):
+    def _filament_guard(self, tnn=None):
+        return self.host_guard()
+
+
 class ExtrusionTests(unittest.TestCase):
     def test_heat_repeats_until_strict_temperature_window(self):
         calls = []
@@ -19,7 +24,7 @@ class ExtrusionTests(unittest.TestCase):
             calls.append(("pause", deadline))
             heater.smoothed_temp = 199
         reactor.pause = pause
-        box = SimpleNamespace(
+        box = FixtureBox(
             gcode=SimpleNamespace(run_script_from_command=lambda command: calls.append(command)),
             toolhead=SimpleNamespace(extruder=SimpleNamespace(get_heater=lambda: heater)),
             lifecycle=SimpleNamespace(reactor=reactor, is_shutdown=False),
@@ -29,7 +34,7 @@ class ExtrusionTests(unittest.TestCase):
 
     def test_shutdown_still_sets_target_once(self):
         calls = []
-        box = SimpleNamespace(
+        box = FixtureBox(
             gcode=SimpleNamespace(run_script_from_command=calls.append),
             toolhead=SimpleNamespace(extruder=SimpleNamespace(
                 get_heater=lambda: SimpleNamespace(smoothed_temp=20))),
@@ -41,7 +46,7 @@ class ExtrusionTests(unittest.TestCase):
         calls = []
         cfg = SimpleNamespace(Tn_extrude=20, Tn_extrude_velocity=(30, 40),
                               Tn_extrude_temp=210, Tn_extrude_percent=(1, 2))
-        box = SimpleNamespace(boxcfg=cfg, host_guard=lambda: lambda: None, Tn_Extrude=lambda *args: calls.append(args) or False)
+        box = FixtureBox(boxcfg=cfg, host_guard=lambda: lambda: None, Tn_Extrude=lambda *args: calls.append(args) or False)
         self.assertIsNone(Extrusion(box).cmd_Tn_Extrude(object()))
         self.assertEqual(calls, [(20, (30, 40), 210, (1, 2))])
 
@@ -51,7 +56,7 @@ class ProfileTests(unittest.TestCase):
         calls, messages = [], []
         speeds = {"a": 2, "b": 3, "unknown": None}
         cfg = SimpleNamespace(Tn_extrude_velocity=(31, 42), Tn_extrude_percent=(1, 2))
-        box = SimpleNamespace(boxcfg=cfg, host_guard=lambda: lambda: None, gcode=SimpleNamespace(respond_info=messages.append),
+        box = FixtureBox(boxcfg=cfg, host_guard=lambda: lambda: None, gcode=SimpleNamespace(respond_info=messages.append),
                               get_material_max_extrusion_speed=lambda t: calls.append(t) or speeds[t])
         action = Extrusion(box)
         self.assertEqual(action.get_flush_velocity("a", "b"), ([180], [1]))
@@ -62,7 +67,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_temperature_profile(self):
         messages = []
-        box = SimpleNamespace(host_guard=lambda: lambda: None, get_material_target_temp={"a": 220, "b": 200}.get,
+        box = FixtureBox(host_guard=lambda: lambda: None, get_material_target_temp={"a": 220, "b": 200}.get,
                               gcode=SimpleNamespace(respond_info=messages.append))
         self.assertEqual(Extrusion(box).get_flush_temp("a", "b"), (220, 200, 220))
         self.assertEqual(messages, ["flush_temp: 220"])
@@ -76,7 +81,7 @@ class ColorPurgeTests(unittest.TestCase):
             def __getitem__(self, index):
                 return (self.r, self.g, self.b)
         events = []
-        box = SimpleNamespace(
+        box = FixtureBox(
             host_guard=lambda: lambda: events.append('guard'),
             ffi_main=SimpleNamespace(new=lambda kind: RGB()),
             ffi_lib=SimpleNamespace(get_flushing_volume=lambda a, b: events.append((a, b)) or 100),
@@ -90,7 +95,7 @@ class ColorPurgeTests(unittest.TestCase):
 
     def test_invalid_color_skips_native_call(self):
         rgb = SimpleNamespace()
-        box = SimpleNamespace(host_guard=lambda: lambda: None,
+        box = FixtureBox(host_guard=lambda: lambda: None,
                               ffi_main=SimpleNamespace(new=lambda kind: rgb))
         self.assertIsNone(Extrusion(box).get_flush_len((1,), (1, 2, 3)))
 
@@ -98,7 +103,7 @@ class ColorPurgeTests(unittest.TestCase):
 class ColorCommandTests(unittest.TestCase):
     def test_color_arguments_and_short_input(self):
         messages, calls = [], []
-        box = SimpleNamespace(host_guard=lambda: lambda: None,
+        box = FixtureBox(host_guard=lambda: lambda: None,
                               gcode=SimpleNamespace(respond_info=messages.append))
         action = Extrusion(box)
         action.get_flush_len = lambda *args: calls.append(args)
@@ -115,7 +120,7 @@ class ColorCommandTests(unittest.TestCase):
 class ArrayCommandTests(unittest.TestCase):
     def test_array_parsing_and_short_matrix_failure(self):
         messages = []
-        box = SimpleNamespace(host_guard=lambda: lambda: None,
+        box = FixtureBox(host_guard=lambda: lambda: None,
                               gcode=SimpleNamespace(respond_info=messages.append))
         action = Extrusion(box)
         cmd = SimpleNamespace(get_command_parameters=lambda: {"FLUSH_ARRAY": "1,,2,3,4_5,6,7,8_9,10,11,12_13,14,15,16"})
@@ -136,7 +141,7 @@ class MaterialFlushTests(unittest.TestCase):
                 cfg = SimpleNamespace(Tn_retrude=-20, Tn_extrude_velocity=(40,),
                     Tn_extrude_temp=220, Tn_extrude_percent=(1,),
                     extrude_pos_x=1, extrude_pos_y=2, safe_pos_y=3)
-                box = SimpleNamespace(boxcfg=cfg, host_guard=lambda: lambda: None,
+                box = FixtureBox(boxcfg=cfg, host_guard=lambda: lambda: None,
                     if_in_resume=lambda: False, gcode_move=SimpleNamespace(absolute_coord=True),
                     Tn_Extrude=lambda *args, **kwargs: calls.append(args),
                     nozzle_clean=lambda: None,
@@ -156,7 +161,7 @@ class MaterialFlushTests(unittest.TestCase):
         def script(value):
             calls.append(value)
             move.absolute_coord = False
-        box = SimpleNamespace(boxcfg=cfg, host_guard=lambda: lambda: None,
+        box = FixtureBox(boxcfg=cfg, host_guard=lambda: lambda: None,
                               if_in_resume=lambda: False, gcode_move=move,
                               Tn_Extrude=lambda *a, **kw: calls.append((a, kw)) or False,
                               nozzle_clean=lambda: calls.append('clean'),
@@ -170,7 +175,7 @@ class MaterialFlushTests(unittest.TestCase):
         self.assertTrue(move.absolute_coord)
 
     def test_resume_skips_flush(self):
-        box = SimpleNamespace(host_guard=lambda: lambda: None, if_in_resume=lambda: True)
+        box = FixtureBox(host_guard=lambda: lambda: None, if_in_resume=lambda: True)
         self.assertIsNone(Extrusion(box).cmd_material_flush(object()))
 
 
@@ -179,7 +184,7 @@ class ExtrusionActionTests(unittest.TestCase):
         events = []
         readings = iter(readings)
         cfg = SimpleNamespace(buffer_empty_len=10, extrude_pos_x=12, extrude_pos_y=34, safe_pos_y=30, diff_length=-2)
-        box = SimpleNamespace(
+        box = FixtureBox(
             boxcfg=cfg, host_guard=lambda: lambda: None,
             toolhead=SimpleNamespace(extruder=SimpleNamespace(get_heater=lambda: SimpleNamespace(can_extrude=True))),
             print_stats=SimpleNamespace(state='printing'),
@@ -286,7 +291,7 @@ class FlushFallbackTests(unittest.TestCase):
         cfg = SimpleNamespace(Tn_retrude=-20, Tn_extrude_velocity=(50,),
                               Tn_extrude_temp=220, Tn_extrude_percent=(1,),
                               extrude_pos_x=1, extrude_pos_y=2, safe_pos_y=3)
-        box = SimpleNamespace(
+        box = FixtureBox(
             boxcfg=cfg, host_guard=lambda: lambda: None, if_in_resume=lambda: False,
             gcode=SimpleNamespace(respond_info=calls.append, run_script_from_command=calls.append),
             gcode_move=SimpleNamespace(absolute_coord=True),
@@ -317,8 +322,9 @@ class BoxIntegrationTests(unittest.TestCase):
         events = []
         with tempfile.TemporaryDirectory() as directory:
             box = Box(FakeConfig({'bus': 'custom_bus', 'version': 1}), directory)
-            box.lifecycle = SimpleNamespace(running=True, passive=False,
-                                            _report_guard=lambda address=None: lambda: None)
+            box.lifecycle = SimpleNamespace(running=True, passive=False, check=lambda: None,
+                                            online=lambda address: False,
+                                            _report_guard=lambda address=None, **kw: lambda: None)
             box.gcode = SimpleNamespace(run_script_from_command=events.append)
             box.toolhead = SimpleNamespace(extruder=SimpleNamespace(
                 get_heater=lambda: SimpleNamespace(can_extrude=True)))
@@ -344,7 +350,7 @@ class CleanPreflightTests(unittest.TestCase):
         calls = []
         cfg = SimpleNamespace(Tn_retrude=-20, Tn_extrude_velocity=(50,),
                               Tn_extrude_temp=220, Tn_extrude_percent=(1,))
-        box = SimpleNamespace(boxcfg=cfg, host_guard=lambda: lambda: None,
+        box = FixtureBox(boxcfg=cfg, host_guard=lambda: lambda: None,
                               if_in_resume=lambda: False,
                               gcode=SimpleNamespace(respond_info=calls.append),
                               Tn_Extrude=lambda *a, **kw: calls.append('feed'))
