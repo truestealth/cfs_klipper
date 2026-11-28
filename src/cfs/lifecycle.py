@@ -253,8 +253,10 @@ class Lifecycle:
             self.disconnect(address)
 
     def get_connect_state(self):
+        """Initialize new devices and return fresh ordinary early polls from this scan."""
         guard = self._report_guard(operation=False)
         guard()
+        early_polls = {}
         for address in range(1, 5):
             guard()
             state = self.box.box_state.get_Tn_data(address, "state")
@@ -287,8 +289,11 @@ class Lifecycle:
             if self.box.device_versions.profile(address) is None:
                 if self.box.device_versions.observation_only(address):
                     if self.passive:
-                        self._poll_state(address)
+                        result = self._poll_state(address)
                         guard()
+                        frame = self.box.last_replies.get(address)
+                        if result is True and frame is not None and frame.status == 0:
+                            early_polls[address] = self.box.device_versions.generation(address)
                     else:
                         self.box.box_state.modify_Tn_data(address, "disconnect", "state")
                 self._initialized[address] = self.box.device_versions.generation(address)
@@ -336,6 +341,7 @@ class Lifecycle:
                     and self.box.box_state.get_Tn_data(address, "state") == "connect"):
                 # This records a completed host startup attempt, not motion.
                 self._initialized[address] = self.box.device_versions.generation(address)
+        return early_polls
 
     def preloading_permission(self, address):
         if self.passive:
@@ -371,12 +377,13 @@ class Lifecycle:
                     self.reactor.pause(self.reactor.monotonic() + 0.5)
                     self.check(generation)
                 self._initial_wait_done = True
-            self.get_connect_state()
+            early_polls = self.get_connect_state()
             self.check(generation)
             self.address = self.address % 4 + 1
             address = self.address
             if (self.box.box_state.get_Tn_data(address, "state") == "connect"
                     and self.box.heart_process_enable[address - 1]
+                    and early_polls.get(address) != self.box.device_versions.generation(address)
                     and (self.box.device_versions.profile(address) is not None
                          or self.passive and self.box.device_versions.observation_only(address))):
                 result = self._poll_state(address)

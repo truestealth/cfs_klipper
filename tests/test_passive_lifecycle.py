@@ -96,9 +96,15 @@ class PassiveLifecycleTests(unittest.TestCase):
                 before = self.box.store.path.read_bytes()
                 timer = self.ready()
                 self.reactor.fire(timer)
-                self.assertEqual(self.native.commands(), [(1, 0x14, b""), (1, 0x0A, b""), (1, 0x0A, b"")])
+                self.assertEqual(self.native.commands(), [(1, 0x14, b""), (1, 0x0A, b"")])
                 self.assertIsNone(self.box.device_versions.profile(1))
                 self.assertEqual(self.box.get_status(0)["T1"]["temperature"], "20")
+                self.native.calls.clear()
+                for _ in range(3):
+                    self.reactor.fire(timer)
+                    self.assertEqual(self.native.calls, [])
+                self.reactor.fire(timer)
+                self.assertEqual(self.native.commands(), [(1, 0x0A, b"")])
                 command = self.printer.gcode.commands["BOX_GET_BOX_STATE"]
                 event = bytes((1, 2, 3, 0))
                 fault = bytes((23, 42, 0x80, 4))
@@ -121,6 +127,71 @@ class PassiveLifecycleTests(unittest.TestCase):
                 self.assertEqual(self.box.store.path.read_bytes(), before)
                 self.assertEqual(self.printer.gcode.scripts, [])
 
+    def test_four_early_addresses_are_observed_on_the_first_tick_then_rotate(self):
+        self.make_box(online=(1, 1, 1, 1))
+        self.native.version = b"109"
+        timer = self.ready()
+        self.reactor.fire(timer)
+        self.assertEqual(self.native.commands(), [(address, command, b"")
+                                                 for address in range(1, 5)
+                                                 for command in (0x14, 0x0A)])
+        for address in (2, 3, 4, 1):
+            self.native.calls.clear()
+            self.reactor.fire(timer)
+            self.assertEqual(self.native.commands(), [(address, 0x0A, b"")])
+        self.table[2].online = 0
+        self.reactor.fire(timer)
+        self.table[2].online = 1
+        self.native.calls.clear()
+        self.reactor.fire(timer)
+        self.assertEqual(self.native.commands(), [(3, 0x14, b""), (3, 0x0A, b"")])
+
+    def test_early_startup_retries_nonordinary_or_missing_state_in_the_same_tick(self):
+        event = b"\x01\x02\x03\x00"
+        cases = (
+            ("slot event", reply(1, 0x0A, status=0x30, data=event)),
+            ("fault", reply(1, 0x0A, status=0x50, data=b"\x14\x1e\x80\x04")),
+            ("wrong address", reply(2, 0x0A, data=b"\x14\x1e\x00\x01")),
+            ("wrong width", reply(1, 0x0A, data=b"\x14\x1e")),
+            ("missing", None),
+        )
+        for case, first in cases:
+            with self.subTest(case=case):
+                self.make_box()
+                self.native.version = b"112"
+                self.box.events.process = lambda *args: self.fail("executed slot event")
+                self.lifecycle.report_error = lambda *args: self.fail("executed error policy")
+                ordinary = reply(1, 0x0A, data=b"\x1c\x1e\x00\x03")
+                self.native.responses[1, 0x0A] = [first, ordinary]
+                timer = self.ready()
+                self.assertEqual(self.reactor.fire(timer), self.reactor.monotonic() + 1)
+                self.assertEqual(self.native.commands(),
+                                 [(1, 0x14, b""), (1, 0x0A, b""), (1, 0x0A, b"")])
+                self.assertEqual(self.box.box_state.get_Tn_data(1, "temperature"), "28")
+                self.assertEqual(self.box.box_state.get_box_mode(1), "3")
+                self.assertEqual(self.lifecycle.counters[0], 5)
+                if case == "slot event":
+                    self.assertEqual(self.box.slot_events[1]["data"], event)
+                self.assertEqual(self.printer.gcode.scripts, [])
+
+    def test_early_startup_observation_cannot_cover_a_changed_generation(self):
+        self.make_box(online=(1, 1, 0, 0))
+        self.native.version = b"109"
+
+        def reconnect_early_during_sibling_identification():
+            identity = b"112" + self.native.serial
+            self.box._accept_identity(1, identity, reply(1, 0x14, data=identity))
+            return reply(2, 0x14, data=b"113" + b"B" * 19)
+
+        self.native.responses[2, 0x14] = [reconnect_early_during_sibling_identification]
+        self.native.responses[1, 0x0A] = [reply(1, 0x0A, data=b"\x14\x1e\x00\x01"),
+                                          reply(1, 0x0A, data=b"\x1c\x1e\x00\x03")]
+        self.reactor.fire(self.ready())
+        self.assertEqual(self.native.commands(), [(1, 0x14, b""), (1, 0x0A, b""),
+                                                 (2, 0x14, b""), (2, 0x0A, b""),
+                                                 (2, 0x08, b"\x00"), (1, 0x0A, b"")])
+        self.assertEqual(self.box.box_state.get_Tn_data(1, "temperature"), "28")
+
     def test_explicit_early_reads_validate_native_replies_without_updates(self):
         rfid = b"A:busy;B:none;C:unknown;D:" + b"x;\x00:\n" * 8 + b";"
         reads = (
@@ -135,8 +206,7 @@ class PassiveLifecycleTests(unittest.TestCase):
                 self.make_box()
                 self.native.version = version
                 self.reactor.fire(self.ready())
-                self.assertEqual(self.native.commands(), [(1, 0x14, b""),
-                                                         (1, 0x0A, b""), (1, 0x0A, b"")])
+                self.assertEqual(self.native.commands(), [(1, 0x14, b""), (1, 0x0A, b"")])
                 self.lifecycle.report_error = lambda *args: self.fail("unexpected report")
                 self.box._schedule_groups = lambda *args: self.fail("unexpected cache scheduling")
                 state = self.box.box_state

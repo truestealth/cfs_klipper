@@ -90,7 +90,7 @@ class BootstrapTests(unittest.TestCase):
             box = runpy.run_path(str(entry), run_name='extras.box')['load_config'](self.config)
             self.printer.send_event('klippy:ready')
             self.reactor.fire(box.lifecycle._timer)
-        self.assertEqual(self.native.commands(), [(1, 0x14, b''), (1, 0x0A, b''), (1, 0x0A, b'')])
+        self.assertEqual(self.native.commands(), [(1, 0x14, b''), (1, 0x0A, b'')])
         self.assertEqual(box.get_status(0)['T1']['temperature'], '20')
         self.assertIsNone(box.device_versions.profile(1))
 
