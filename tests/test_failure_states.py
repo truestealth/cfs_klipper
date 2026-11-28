@@ -140,6 +140,9 @@ class FailureStateTests(unittest.TestCase):
                        "flush_err", "filament_err", "empty_print", "print_end_err"):
             with self.subTest(reason=reason):
                 self.prepare_recovery(reason)
+                if reason in ("extruder_extrude_err", "flush_err", "empty_print"):
+                    self.box.last_cmd = "T1A"
+                    self.fixture.head(True)
                 self.box.Tnn_retry_process()
                 self.assert_released()
                 self.assertIsNone(self.box.move_z)
@@ -148,7 +151,11 @@ class FailureStateTests(unittest.TestCase):
                 self.assertEqual(self.box.speed_factor, 0.7)
                 self.assertIsNone(self.box.error)
                 self.assertEqual(self.box.error_tnn, dict.fromkeys(("last_tnn", "tnn", "addr", "vtnn")))
-                self.assertEqual(self.gcode.scripts[-1], "RESUME")
+                if reason == "print_end_err":
+                    self.assertIn("END_PRINT", self.gcode.scripts)
+                    self.assertNotIn("RESUME", self.gcode.scripts)
+                else:
+                    self.assertEqual(self.gcode.scripts[-1], "RESUME")
                 self.assertIn({"tn_move_z": 0}, [kwargs for args, kwargs in self.printer.records])
 
     def test_each_recovery_leaf_exception_preserves_the_state_at_its_failure(self):
@@ -168,7 +175,7 @@ class FailureStateTests(unittest.TestCase):
                 self.assertEqual((self.box.max_velocity, self.box.max_accel), (300, 1500))
                 self.assertEqual(self.box.speed_factor, 0.7)
                 self.assertEqual(self.box.motion.fan0_last_value, 63.75)
-                retained = phase in ("retract", "filament")
+                retained = phase in ("cut", "retract", "filament", "empty")
                 self.assertEqual(self.box.error, reason if retained else None)
                 expected = original_context if retained else dict.fromkeys(original_context)
                 self.assertEqual(self.box.error_tnn, expected)

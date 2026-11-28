@@ -24,6 +24,7 @@ class RecoveryActionTests(unittest.TestCase):
         for timer in tuple(self.lifecycle._callbacks):
             self.reactor.fire(timer)
         self.box.virtual_sdcard.resume_tnn = None
+        self.box.virtual_sdcard.current_file.closed = False
         self.box.gcode_move.speed = 25
         self.printer.heater.target_temp = 220
         self.printer.heater.min_extrude_temp = 170
@@ -184,6 +185,123 @@ class RecoveryActionTests(unittest.TestCase):
         self.assertFalse(self.box.operations.active)
         self.assertIn((1, 0x10, b"\x01\x04\x00"), self.native.commands())
         self.assertEqual(self.gcode.scripts[-1], "RESUME")
+
+    def test_retry_does_not_resume_without_actual_sensor_or_expected_tool(self):
+        for failure in ("empty head", "no sensor", "wrong tool"):
+            with self.subTest(failure=failure):
+                self.make_box()
+                self.box.print_stats.state = "paused"
+                self.box.error = "box_extrude_err"
+                self.box.error_tnn.update(tnn="T1A", addr=1)
+                purge = self.box.material_change_flush
+
+                def lose_confirmation(*args, **kwargs):
+                    result = purge(*args, **kwargs)
+                    if failure == "empty head":
+                        self.head(False)
+                    elif failure == "no sensor":
+                        self.lifecycle.head_sensor = None
+                    else:
+                        self.box.last_cmd = "T1B"
+                    return result
+
+                self.box.material_change_flush = lose_confirmation
+                self.command("BOX_TNN_RETRY_PROCESS")
+                self.assertIn((1, 0x10, b"\x01\x04\x00"), self.native.commands())
+                self.assertNotIn("RESUME", self.gcode.scripts)
+                self.assertEqual(self.box.print_stats.state, "paused")
+
+    def test_retry_rechecks_head_inside_retained_resume_before_restart(self):
+        self.make_box()
+        self.box.print_stats.state = "paused"
+        self.box.error = "box_extrude_err"
+        self.box.error_tnn.update(tnn="T1A", addr=1)
+
+        def resume(_):
+            self.command("BOX_ERROR_CLEAR")
+            self.head(False)
+            self.command("BOX_RESUME_EXTRUDE")
+            self.box.print_stats.state = "printing"
+
+        self.gcode.register_command("RESUME", resume)
+        with self.assertRaisesRegex(CommandError, "lost head-sensor confirmation"):
+            self.command("BOX_TNN_RETRY_PROCESS")
+        self.assertIn("RESUME", self.gcode.scripts)
+        self.assertEqual(self.box.print_stats.state, "paused")
+        self.assertIsNone(self.box.recovery._retry_resume_check)
+
+    def test_retrude_retry_refuses_stale_saved_source_when_early_source_is_unresolved(self):
+        self.make_box()
+        self.box.device_versions.set_family(2, "cfs0")
+        self.box.device_versions.update(2, b"112" + b"B" * 19)
+        self.box.device_versions.invalidate(2)
+        self.box.print_stats.state = "paused"
+        self.box.error = "retrude_err"
+        self.box.error_tnn.update(last_tnn="T1A", tnn="T1A", addr=1)
+        self.assertIsNone(self.box.last_cmd)
+        with self.assertRaisesRegex(CommandError, "early CFS firmware cannot be ruled out"):
+            self.command("BOX_TNN_RETRY_PROCESS")
+        self.assertEqual(self.box.error, "retrude_err")
+        self.assertEqual(self.box.error_tnn["last_tnn"], "T1A")
+        self.assertEqual(self.native.calls, [])
+        self.assertEqual(self.gcode.scripts, [])
+
+    def test_retrude_retry_carries_verified_return_into_cross_box_load(self):
+        self.make_box()
+        self.fixture.second_box()
+        self.box.device_versions.set_family(3, "cfs0")
+        self.box.device_versions.update(3, b"112" + b"C" * 19)
+        self.box.device_versions.invalidate(3)
+        self.box.last_cmd = "T1A"
+        self.box.print_stats.state = "paused"
+        self.box.error = "retrude_err"
+        self.box.error_tnn.update(last_tnn="T1A", tnn="T2B", addr=1)
+        self.head(False)
+        self.command("BOX_TNN_RETRY_PROCESS")
+        commands = self.native.commands()
+        self.assertTrue(any(address == 1 and opcode == 0x11 for address, opcode, _ in commands))
+        self.assertTrue(any(address == 2 and opcode == 0x10 for address, opcode, _ in commands))
+        self.assertEqual(self.box.last_cmd, "T2B")
+        self.assertEqual(self.gcode.scripts[-1], "RESUME")
+
+    def test_retry_does_not_return_disconnected_source_for_healthy_target(self):
+        self.make_box()
+        self.fixture.second_box()
+        self.box.last_cmd = "T1A"
+        self.box.print_stats.state = "paused"
+        self.box.error = "retrude_err"
+        self.box.error_tnn.update(last_tnn="T1A", tnn="T2B", addr=1)
+        self.lifecycle.address_table[0].online = 0
+        with self.assertRaisesRegex(CommandError, "address 1 is disconnected"):
+            self.command("BOX_TNN_RETRY_PROCESS")
+        self.assertEqual(self.box.last_cmd, "T1A")
+        self.assertEqual(self.box.error, "retrude_err")
+        self.assertEqual(self.box.error_tnn["tnn"], "T2B")
+        self.assertEqual(self.native.calls, [])
+        self.assertEqual(self.gcode.scripts, [])
+
+    def test_power_loss_hint_cannot_authorize_retry_with_unresolved_early_source(self):
+        for restore_before_discovery in (True, False):
+            with self.subTest(restore_before_discovery=restore_before_discovery):
+                self.make_box()
+                self.box.store.update("last_cmd", last_cmd="T1A")
+                if restore_before_discovery:
+                    self.command("BOX_POWER_LOSS_RESTORE")
+                self.box.device_versions.set_family(2, "cfs0")
+                self.box.device_versions.update(2, b"112" + b"B" * 19)
+                self.box.device_versions.invalidate(2)
+                if not restore_before_discovery:
+                    self.command("BOX_POWER_LOSS_RESTORE")
+                self.gcode.scripts.clear()
+                self.box.print_stats.state = "paused"
+                self.box.error = "retrude_err"
+                self.box.error_tnn.update(last_tnn="T1A", tnn="T1A", addr=1)
+                with self.assertRaisesRegex(CommandError, "early CFS firmware cannot be ruled out"):
+                    self.command("BOX_TNN_RETRY_PROCESS")
+                self.assertEqual(self.box.last_cmd, "T1A")
+                self.assertEqual(self.box.error, "retrude_err")
+                self.assertEqual(self.native.calls, [])
+                self.assertEqual(self.gcode.scripts, [])
 
     def test_retry_failure_preserves_first_nested_reason_and_cools_without_resume(self):
         self.make_box()

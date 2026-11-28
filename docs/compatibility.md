@@ -120,8 +120,9 @@ The implemented host policies are:
 A failed tool change from virtual SD keeps the target, open file and continuation
 position across `BOX_ERROR_CLEAR`. After inserting filament, press **Retry** to
 check the selected slot and run the existing load and purge phases.
-`BOX_RESUME_EXTRUDE` gates continuation on the real head sensor. A failed retry
-leaves the job paused.
+Retry checks that the expected physical slot is active and the real head sensor
+detects filament immediately before `RESUME` and again in `BOX_RESUME_EXTRUDE`.
+Missing context or a failed phase leaves the job paused.
 
 Ending-material drain, candidate selection, deferred refill, macro replay and
 power-loss hint restoration have PC checks. Refill decisions require fresh

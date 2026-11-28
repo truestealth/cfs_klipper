@@ -22,7 +22,7 @@ class RecoveryTests(unittest.TestCase):
             box_state=BoxState(), error="box_extrude_err", last_err="key835",
             error_tnn=dict(last_tnn="T1A", tnn="T2B", addr=2, vtnn="T2B"),
             error_next_macro=[], material_auto_refill_flag=True,
-            last_cmd="T1A", device_versions=DeviceVersions(), _binding_generation=1,
+            last_cmd="T1A", _source_from_restore=False, device_versions=DeviceVersions(), _binding_generation=1,
             heart_process_enable=[True] * 4, native=object(),
             print_stats=SimpleNamespace(state="paused"),
             gcode=SimpleNamespace(run_script_from_command=self.action("gcode"),
@@ -32,6 +32,7 @@ class RecoveryTests(unittest.TestCase):
                                         record_error=self.record)
         box.lifecycle._report_guard = lambda address=None, operation=True: Lifecycle._report_guard(
             box.lifecycle, address, operation)
+        box.mechanics_guard = self.mechanics_guard
         box.motion = SimpleNamespace(**{name: self.action(name) for name in (
             "go_to_extrude_pos", "z_restore", "restore_printer_accel")})
         for name in ("communication_set_box_mode", "do_after_extrude", "set_cool_temp",
@@ -41,12 +42,21 @@ class RecoveryTests(unittest.TestCase):
             setattr(box, name, self.action(name))
         box.if_in_resume = self.action("in_resume", False)
         box.get_filament_sensor_detect = self.action("head", True)
+        box.has_actual_head_sensor = lambda: True
         box.get_material_target_temp = self.action("temperature", 220)
         self.recovery = Recovery(box)
 
     def check(self, generation=None):
         if generation is not None and generation != self.box.lifecycle._generation:
             raise LifecycleStopped("stopped")
+
+    def mechanics_guard(self, *addresses, unknown_source=False, operation=True):
+        guards = [self.box.lifecycle._report_guard(address, operation=operation) for address in addresses]
+
+        def check():
+            for guard in guards:
+                guard()
+        return check
 
     def action(self, name, default=True):
         def action(*args, **kwargs):
@@ -152,11 +162,11 @@ class RecoveryTests(unittest.TestCase):
         self.assertIsNone(self.recovery.cmd_error_clear(object()))
         self.assertIsNone(self.recovery.cmd_Tnn_retry_process(object()))
 
-    def test_dispatch_initial_none_still_restores_and_resumes(self):
+    def test_dispatch_initial_none_never_requests_resume(self):
         self.recovery.clear_err()
         self.recovery.Tnn_retry_process()
-        self.assertEqual(self.names(), ["in_resume", "do_after_extrude", "gcode"])
-        self.assertEqual(self.commands(), ["RESUME"])
+        self.assertEqual(self.names(), ["in_resume", "do_after_extrude"])
+        self.assertEqual(self.commands(), [])
 
     def test_dispatch_resume_guard_preserves_flags_and_queue(self):
         self.results["in_resume"] = "busy"
@@ -187,7 +197,7 @@ class RecoveryTests(unittest.TestCase):
                 self.assertIn(("wait_box_preloading", (), {"addr": 0}), self.events)
                 self.assertEqual(self.names()[-2:], ["do_after_extrude", "set_cool_temp"])
 
-    def test_dispatch_each_leaf_ignores_its_false_result(self):
+    def test_dispatch_each_leaf_false_prevents_mechanical_tail(self):
         reasons = ("retrude_err", "box_extrude_err", "extruder_extrude_err", "flush_err",
                    "filament_err", "empty_print", "print_end_err")
         for reason in reasons:
@@ -196,7 +206,8 @@ class RecoveryTests(unittest.TestCase):
                 self.box.error = reason
                 setattr(self.recovery, reason + "_retry_process", self.action("leaf", False))
                 self.recovery.Tnn_retry_process()
-                self.assertEqual(self.names()[-3:], ["leaf", "do_after_extrude", "set_cool_temp"])
+                self.assertEqual(self.names()[-2:], ["leaf", "set_cool_temp"])
+                self.assertNotIn("do_after_extrude", self.names())
                 self.assertEqual(self.commands(), ["WAIT_EXTRUSION_ALL_MATERIALS"] if reason == "filament_err" else [])
                 self.assertEqual("go_to_extrude_pos" in self.names(), reason == "empty_print")
 
@@ -211,11 +222,30 @@ class RecoveryTests(unittest.TestCase):
 
     def test_cut_retry_allows_child_operation_ownership_and_uses_saved_virtual(self):
         self.box.error = "cut_err"
-        self.results["Tn_action"] = lambda: setattr(self.box.operations, "_serial", 9)
+
+        def select():
+            self.box.operations._serial = 9
+            self.box.last_cmd = "T2B"
+            return True
+
+        self.results["Tn_action"] = select
         self.recovery.Tnn_retry_process()
-        self.assertIn(("Tn_action", ("T2B",), {}), self.events)
+        self.assertIn(("Tn_action", ("T2B",), {"resume_refill": False}), self.events)
         self.assertIsNone(self.box.error)
-        self.assertEqual(self.commands(), ["RESUME"])
+        self.assertEqual(self.commands(), ["M400", "RESUME"])
+
+    def test_failed_cut_preserves_paused_error_without_resuming(self):
+        self.box.error = "cut_err"
+        context = self.box.error_tnn.copy()
+        self.box.error_next_macro = ["BOX_MOVE_TO_CUT"]
+        self.results["Tn_action"] = False
+        self.assertIs(self.recovery.Tnn_retry_process(), False)
+        self.assertEqual(self.box.error, "cut_err")
+        self.assertEqual(self.box.last_err, "key835")
+        self.assertEqual(self.box.error_tnn, context)
+        self.assertEqual(self.box.error_next_macro, ["BOX_MOVE_TO_CUT"])
+        self.assertNotIn("do_after_extrude", self.names())
+        self.assertNotIn("RESUME", self.commands())
 
     def test_dispatch_post_action_does_not_resume_nonpaused_print(self):
         self.recovery.clear_err()
@@ -224,13 +254,14 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.commands(), [])
         self.assertNotIn("set_cool_temp", self.names())
 
-    def test_dispatch_uses_stored_error_even_when_leaf_returns_false(self):
+    def test_dispatch_stops_when_leaf_clears_error_then_returns_false(self):
         def leaf():
             self.recovery.clear_err()
             return False
         self.recovery.box_extrude_err_retry_process = leaf
         self.recovery.Tnn_retry_process()
-        self.assertEqual(self.commands(), ["RESUME"])
+        self.assertEqual(self.commands(), [])
+        self.assertNotIn("do_after_extrude", self.names())
         self.assertNotIn("set_cool_temp", self.names())
 
     def test_dispatch_selects_error_after_preload_wait(self):
@@ -258,16 +289,16 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(modes, [(expected, "IDLE")] if expected else [])
                 self.assertEqual(self.commands(), ["M400"])
 
-    def test_macro_snapshot_replays_all_commands_even_when_error_reappears(self):
+    def test_macro_snapshot_stops_when_error_reappears(self):
         self.box.error_next_macro = ["FIRST", "SECOND"]
         def replay():
             self.box.error_next_macro.append("NEW")
             self.box.error = "macro_cut_err"
             return False
         self.results["gcode"] = replay
-        self.assertIsNone(self.recovery.macro_err_retry_process())
-        self.assertEqual(self.commands(), ["FIRST", "SECOND", "M400"])
-        self.assertEqual(self.box.error_next_macro, ["NEW"] * 3)
+        self.assertIs(self.recovery.macro_err_retry_process(), False)
+        self.assertEqual(self.commands(), ["FIRST"])
+        self.assertEqual(self.box.error_next_macro, ["NEW"])
 
     def test_macro_idle_false_preserves_queue_and_error(self):
         self.box.error_next_macro = ["FIRST", "SECOND"]
@@ -295,12 +326,15 @@ class RecoveryTests(unittest.TestCase):
                 self.assertIs(self.recovery.print_end_err_retry_process(), False if stops else None)
                 self.assertEqual(self.commands(), [] if stops else ["END_PRINT"])
 
-    def test_empty_print_ignores_mode_and_heat_false(self):
-        self.results.update(communication_set_box_mode=False, quickly_wait_heating=False)
-        self.assertIsNone(self.recovery.empty_print_retry_process())
-        self.assertEqual(self.names(), ["communication_set_box_mode"] * 2 + ["temperature", "quickly_wait_heating"])
-        self.assertEqual(self.events[1], ("communication_set_box_mode", (2, "PRINT"), {"num": "B"}))
-        self.assertIsNone(self.box.error)
+    def test_empty_print_keeps_error_on_mode_or_heat_failure(self):
+        for failed in ("communication_set_box_mode", "quickly_wait_heating"):
+            with self.subTest(failed=failed):
+                self.setUp()
+                self.box.error = "empty_print"
+                self.results[failed] = False
+                self.assertIs(self.recovery.empty_print_retry_process(), False)
+                self.assertEqual(self.names()[-1], failed)
+                self.assertEqual(self.box.error, "empty_print")
 
     def test_empty_print_missing_target_clears(self):
         self.box.error_tnn["tnn"] = None
@@ -308,18 +342,20 @@ class RecoveryTests(unittest.TestCase):
         self.assertIsNone(self.box.error)
         self.assertEqual(self.events, [])
 
-    def test_flush_only_has_distinct_restore_tail_and_ignores_modes(self):
-        self.results["communication_set_box_mode"] = False
+    def test_flush_only_has_distinct_restore_tail_after_confirmed_modes(self):
         self.assertIs(self.recovery.flush_err_retry_process(), True)
-        self.assertEqual(self.names(), ["go_to_extrude_pos", "communication_set_box_mode",
-            "communication_set_box_mode", "material_change_flush", "z_restore", "gcode", "gcode", "restore_printer_accel"])
+        self.assertEqual(self.names(), ["communication_set_box_mode", "communication_set_box_mode",
+            "go_to_extrude_pos", "material_change_flush", "z_restore", "gcode", "gcode", "restore_printer_accel"])
         self.assertEqual(self.commands(), ["G92 E0", "G90"])
 
-    def test_flush_only_missing_target_moves_before_lookup_error(self):
+    def test_flush_only_missing_target_or_failed_mode_stops_before_motion(self):
+        self.results["communication_set_box_mode"] = False
+        self.assertIs(self.recovery.flush_err_retry_process(), False)
+        self.assertEqual(self.names(), ["communication_set_box_mode"])
+        self.events.clear()
         self.box.error_tnn.update(last_tnn=None, tnn=None)
-        with self.assertRaises(KeyError):
-            self.recovery.flush_err_retry_process()
-        self.assertEqual(self.names(), ["go_to_extrude_pos"])
+        self.assertIs(self.recovery.flush_err_retry_process(), False)
+        self.assertEqual(self.names(), [])
 
     def test_material_leaf_sequences_and_normal_none_completion(self):
         expected = {
@@ -384,10 +420,15 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotIn("go_to_extrude_pos", self.names())
         self.assertIn(("box_retrude_material", (), {}), self.events)
 
-    def test_retract_cut_false_is_ignored(self):
+    def test_retract_cut_false_stops_before_return_or_reload(self):
+        self.box.error = "retrude_err"
+        context = self.box.error_tnn.copy()
         self.results["move_to_cut"] = False
-        self.assertTrue(self.recovery.retrude_err_retry_process())
-        self.assertIn("box_retrude_material", self.names())
+        self.assertIs(self.recovery.retrude_err_retry_process(), False)
+        self.assertNotIn("box_retrude_material", self.names())
+        self.assertNotIn("box_extrude_material", self.names())
+        self.assertEqual(self.box.error, "retrude_err")
+        self.assertEqual(self.box.error_tnn, context)
 
     def test_numeric_zero_stage_results_are_not_false_singleton(self):
         self.results.update(box_retrude_material=0, box_extrude_material=0,
