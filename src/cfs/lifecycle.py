@@ -118,6 +118,8 @@ class Lifecycle:
             if self.passive:
                 logging.info("CFS admission ready: identity and telemetry only; host actions blocked")
             else:
+                box.printing.bind_start_checkpoint()
+                box.recovery.bind_resume()
                 logging.info("CFS ready: normal Box commands enabled")
             self.printer.send_event("box:ready")
             self.check(generation)
@@ -138,6 +140,8 @@ class Lifecycle:
         if trial is not None:
             trial.cancel()
         self.running, self.is_shutdown = False, True
+        self.box.recovery.unbind_resume()
+        self.box.printing.unbind_start_checkpoint()
         self.box.resume.shutdown()
         # These describe extension-owned work, which cannot survive shutdown.
         # Error/source hints remain available for explicit recovery after ready.

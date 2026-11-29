@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from cfs.lifecycle import LifecycleStopped
 from cfs.native import UnsupportedRequest, build_request
+from macro_harness import Config
 from test_box_data import CommandError
 from test_host_actions import HostCommand
 from test_material_workflow import WorkflowFixture
@@ -838,6 +839,195 @@ class ActivePrintIntegrationTests(unittest.TestCase):
         fixture.gcode.register_command('_USER_MODEL_BED_MESH', lambda command: meshes.append(True))
         return fixture, meshes
 
+    def install_paused_start_macros(self, fixture, resumed, purges):
+        box, sd = fixture.box, fixture.box.virtual_sdcard
+        sd.sd_paused = False
+        pause = SimpleNamespace(is_paused=False, sd_paused=False, v_sd=sd)
+        fixture.printer.objects['pause_resume'] = pause
+        fixture.lifecycle.errors.current_dispatch = fixture.lifecycle.current_dispatch
+        fixture.printer.heater.min_extrude_temp = 170.
+        move = box.gcode_move
+        move.saved_states = {}
+        move.homing_position = [0., 0., 0., 0.]
+        move.base_position = [0., 0., 0., 0.]
+        move.position_with_transform = lambda: list(fixture.printer.position)
+        move.get_status = lambda now: {
+            'position': list(move.last_position), 'gcode_position': list(move.last_position),
+            'homing_origin': list(move.homing_position), 'speed_factor': 1.,
+            'extrude_factor': 1., 'absolute_coordinates': move.absolute_coord}
+        fixture.printer.objects['toolhead'].get_status = lambda now: {
+            'homed_axes': fixture.base.homed_axes, 'position': list(fixture.printer.position),
+            'axis_minimum': (-5., -.5, -5., 0.), 'axis_maximum': (229., 227.5, 255., 0.)}
+        for axis, minimum, maximum in zip('xyz', (-5., -.5, -5.), (229., 227.5, 255.)):
+            box.boxcfg.config.sections['stepper_' + axis] = dict(position_min=minimum, position_max=maximum)
+        box.boxcfg.safe_pos_y = 215.
+        box.boxcfg.extrude_pos_x, box.boxcfg.extrude_pos_y = 149., 226.
+        box.boxcfg.clean_left_pos_y = box.boxcfg.clean_right_pos_y = 225.3
+        box.boxcfg.clean_right_pos_x = 178.
+
+        def request_pause(command):
+            sd.must_pause_work = pause.is_paused = pause.sd_paused = sd.sd_paused = True
+
+        def save_pause(command):
+            move.saved_states['PAUSE_STATE'] = {
+                'last_position': list(move.last_position), 'base_position': list(move.base_position),
+                'homing_position': list(move.homing_position)}
+
+        def run_worker(command):
+            resumed.append((sd.file_position, box.last_cmd, fixture.lifecycle.head_present()))
+            box.print_stats.state = 'printing'
+            sd.must_pause_work = pause.sd_paused = sd.sd_paused = False
+
+        def retained_resume(command):
+            x, y, z = move.saved_states['PAUSE_STATE']['last_position'][:3]
+            fixture.dispatch('G90\nG1 X%.4f Y%.4f Z%.4f F600' % (x, y, z))
+            pause.send_resume_command()
+            pause.is_paused = False
+
+        def initial_purge(command):
+            purges.append(tuple(fixture.printer.position))
+            fixture.dispatch('G91\nG1 E40 F300\nG90')
+
+        pause.send_resume_command = lambda: run_worker(None)
+        for name, handler in (
+            ('PAUSE', request_pause), ('SAVE_GCODE_STATE', save_pause),
+            ('WAIT_PAUSE', lambda command: fixture.dispatch('G90\nG1 Z50 F600\nM400')),
+            ('_USER_INITIAL_PURGE', initial_purge),
+            ('SET_VELOCITY_LIMIT', lambda command: fixture.primitive('SET_VELOCITY_LIMIT', command)),
+            ('RESUME_BASE', retained_resume),
+        ):
+            fixture.gcode.register_command(name, handler)
+        for name, values in (
+            ('PRINTER_PARAM', {'variable_z_safe_pause': '39.95192113714203',
+                               'variable_hotend_temp': '220.0', 'gcode': ''}),
+            ('RESUME', {'gcode':
+                'BOX_ERROR_CLEAR\nBOX_RESUME_EXTRUDE\n'
+                'M109 S{printer["gcode_macro PRINTER_PARAM"].hotend_temp}\n'
+                '{% set lift = printer["gcode_macro PRINTER_PARAM"].z_safe_pause|int %}'
+                '{% if lift > 2 %}G91\nG1 Z-{lift - 2} F600\nG90\n{% endif %}'
+                'RESUME_BASE {rawparams}'}),
+        ):
+            macro = fixture.host.macro(name, values)
+            fixture.printer.objects['gcode_macro ' + name] = macro
+        box.recovery.bind_resume()
+
+    def paused_start_fixture(self):
+        fixture, _ = self.fixture()
+        box, sd = fixture.box, fixture.box.virtual_sdcard
+        purges, resumed = [], []
+        self.install_paused_start_macros(fixture, resumed, purges)
+        macro = fixture.host.objects['gcode_macro START_PRINT']
+        macro.template = fixture.host.objects['gcode_macro'].load_template(
+            Config(fixture.host, 'gcode_macro START_PRINT', {'gcode':
+                'CFS_PRINT_START_GUARD INITIAL_TOOL=2\n'
+                'M109 S215\nBOX_START_PRINT_EXTRUDE_MATERIAL\n'
+                '_USER_INITIAL_PURGE EXTRUDER_TEMP=215 BED_TEMP=65\n'
+                'SET_VELOCITY_LIMIT ACCEL=20000'}), 'gcode')
+        fixture.printer.objects['gcode_macro START_PRINT'] = macro
+        box.printing.bind_start_checkpoint()
+        sd.get_gcode_flush_para = lambda: {'purge_in_prime_tower': 0}
+        command = 'START_PRINT INITIAL_TOOL=2'
+        start = (command + '\n').encode()
+        comments = b';' + b' ' * (15080 - len(start) - 2) + b'\n'
+        fixture.path.write_bytes(comments + start + b'T2\nG1 X80 Y100\n')
+        fixture.open_job()
+        sd.file_position, sd.next_file_position = len(comments), 15080
+        fixture.head_callback = False
+        fixture.faults[(0x10, b'\x04\x05\x00')] = 0x0c
+        fixture.dispatch(command)
+        self.assertTrue(sd.must_pause_work)
+        self.assertEqual(purges, [])
+        self.assertEqual(resumed, [])
+        self.assertFalse(any(line == 'SET_VELOCITY_LIMIT ACCEL=20000' for _, line in fixture.lines))
+        self.assertIsNotNone(box.recovery.paused_tool)
+        self.assertEqual(box.recovery.paused_tool.target, 'T1C')
+        self.assertEqual(box.recovery.paused_tool.position, 15080)
+        self.assertEqual(fixture.script_errors, [])
+        del fixture.faults[(0x10, b'\x04\x05\x00')]
+        fixture.head_callback = True
+        sd.file_position = sd.next_file_position
+        fixture.pause_job()
+        fixture.base.dispatch = object()
+        return fixture, resumed, purges
+
+    def test_startup_fault_defers_tail_then_manual_purge_and_one_resume_finish_same_job(self):
+        fixture, resumed, purges = self.paused_start_fixture()
+        box = fixture.box
+        fixture.dispatch('BOX_ERROR_CLEAR\nBOX_GO_TO_EXTRUDE_POS\n'
+                         'BOX_EXTRUDE_MATERIAL TNN=T1C\nBOX_EXTRUDER_EXTRUDE TNN=T1C\n'
+                         'BOX_MATERIAL_FLUSH LEN=100 VELOCITY=300 TEMP=200\nRESTORE_POSITION')
+        self.assertTrue(fixture.lifecycle.head_present())
+        self.assertEqual(box.last_cmd, 'T1C')
+        self.assertTrue(box.recovery.paused_tool.ready)
+        fixture.printer.position[:3] = [178., 215., 1.734]
+        box.gcode_move.last_position = list(fixture.printer.position)
+        fixture.dispatch('M104 S0\nM400')
+        fixture.printer.heater.can_extrude = False
+        before = len(fixture.moves)
+        fixture.native_events.clear()
+        fixture.dispatch('RESUME VELOCITY=35')
+        self.assertEqual(resumed, [(15080, 'T1C', True)])
+        self.assertEqual(len(purges), 1)
+        self.assertIsNone(box.recovery.paused_tool)
+        self.assertFalse(any(opcode in (0x10, 0x11) for _, opcode, _ in fixture.native_events))
+        lines = [line for _, line in fixture.lines]
+        self.assertNotIn('G1 Z-37 F600', lines)
+        self.assertIn('RESUME_BASE VELOCITY=35', lines)
+        self.assertEqual(lines.count('SET_VELOCITY_LIMIT ACCEL=20000'), 1)
+        self.assertTrue(all(move['after'][2] >= 1.734 for move in fixture.moves[before:]))
+        self.assertEqual(fixture.script_errors, [])
+
+    def test_resume_rejects_replaced_pause_anchor_before_motion(self):
+        fixture, resumed, purges = self.paused_start_fixture()
+        move = fixture.box.gcode_move
+        move.saved_states['PAUSE_STATE'] = deepcopy(move.saved_states['PAUSE_STATE'])
+        before = len(fixture.moves), len(fixture.native_events)
+        with self.assertRaises(CommandError):
+            fixture.dispatch('RESUME')
+        self.assertEqual((len(fixture.moves), len(fixture.native_events)), before)
+        self.assertEqual((resumed, purges), ([], []))
+        self.assertEqual(fixture.box.print_stats.state, 'paused')
+
+    def test_paused_startup_purge_failure_stops_sd_and_never_replays_partial_tail(self):
+        fixture, resumed, purges = self.paused_start_fixture()
+
+        def interrupted(command):
+            purges.append(True)
+            raise CommandError('synthetic startup purge failure')
+
+        fixture.gcode.register_command('_USER_INITIAL_PURGE', None)
+        fixture.gcode.register_command('_USER_INITIAL_PURGE', interrupted)
+        with self.assertRaises(CommandError):
+            fixture.dispatch('RESUME')
+        self.assertEqual(purges, [True])
+        param = fixture.printer.objects['gcode_macro PRINTER_PARAM']
+        self.assertEqual(param.variables['z_safe_pause'], 39.95192113714203)
+        before = len(fixture.moves), len(fixture.native_events)
+        with self.assertRaises(CommandError):
+            fixture.dispatch('RESUME')
+        self.assertEqual((len(fixture.moves), len(fixture.native_events)), before)
+        self.assertEqual((resumed, purges), ([], [True]))
+        self.assertEqual(fixture.box.print_stats.state, 'paused')
+
+    def test_silent_noop_startup_purge_does_not_resume_the_file(self):
+        fixture, resumed, purges = self.paused_start_fixture()
+        fixture.gcode.register_command('_USER_INITIAL_PURGE', None)
+        fixture.gcode.register_command('_USER_INITIAL_PURGE', lambda command: None)
+        with self.assertRaises(CommandError):
+            fixture.dispatch('RESUME')
+        self.assertEqual((resumed, purges), ([], []))
+        self.assertEqual(fixture.box.print_stats.state, 'paused')
+
+    def test_new_start_guard_retires_pending_recovery_from_the_previous_file_handle(self):
+        fixture, _, _ = self.paused_start_fixture()
+        self.assertIsNotNone(fixture.box.recovery.paused_tool)
+        fixture.finish_file()
+        fixture.open_job()
+        before = len(fixture.moves), len(fixture.native_events)
+        fixture.command('CFS_PRINT_START_GUARD INITIAL_TOOL=2')
+        self.assertIsNone(fixture.box.recovery.paused_tool)
+        self.assertEqual((len(fixture.moves), len(fixture.native_events)), before)
+
     def test_regular_orca_start_changes_three_slots_and_unloads_at_end_without_arming(self):
         fixture, meshes = self.fixture()
         # Orca sends these as ordinary commands before its virtual-SD request.
@@ -884,18 +1074,8 @@ class ActivePrintIntegrationTests(unittest.TestCase):
     def paused_t2_fixture(self):
         fixture, _ = self.fixture()
         box, sd = fixture.box, fixture.box.virtual_sdcard
-        pause_resume = fixture.printer.objects['pause_resume'] = SimpleNamespace(is_paused=False)
-        fixture.lifecycle.errors.current_dispatch = fixture.lifecycle.current_dispatch
-        fixture.printer.heater.target_temp = 0.
-        fixture.printer.heater.min_extrude_temp = 170.
-
-        def request_pause(command):
-            sd.must_pause_work = True
-            pause_resume.is_paused = True
-
-        fixture.gcode.register_command('PAUSE', request_pause)
-        fixture.gcode.register_command('WAIT_PAUSE', lambda command: None)
-        fixture.gcode.register_command('SAVE_GCODE_STATE', lambda command: None)
+        resumed = []
+        self.install_paused_start_macros(fixture, resumed, [])
         fixture.open_job()
         fixture.dispatch('START_PRINT INITIAL_TOOL=0\nT0')
         self.assertEqual(box.last_cmd, 'T1A')
@@ -919,19 +1099,6 @@ class ActivePrintIntegrationTests(unittest.TestCase):
         sd.file_position = sd.next_file_position
         fixture.pause_job()
         fixture.base.dispatch = object()
-
-        # Keep the retained critical order. Only the eventual SD restart is a
-        # test observation, with the real CFS clear and resume hooks dispatched.
-        resumed = []
-
-        def resume_base(command):
-            resumed.append((sd.file_position, box.last_cmd, fixture.lifecycle.head_present()))
-            box.print_stats.state = 'printing'
-            pause_resume.is_paused = False
-            sd.must_pause_work = False
-
-        fixture.host.macro('RESUME', {'gcode': 'BOX_ERROR_CLEAR\nBOX_RESUME_EXTRUDE\nRESUME_BASE'})
-        fixture.gcode.register_command('RESUME_BASE', resume_base)
         fixture.native_events.clear()
         return fixture, resumed
 
@@ -939,16 +1106,17 @@ class ActivePrintIntegrationTests(unittest.TestCase):
         fixture, resumed = self.paused_t2_fixture()
         box, sd = fixture.box, fixture.box.virtual_sdcard
         stopped_at = sd.file_position
+        fixture.material = 0x0B  # C is absent in the live MATERIAL mask.
         with self.assertRaises(CommandError):
             fixture.dispatch('RESUME')
-        self.assertIsNone(box.error)  # BOX_ERROR_CLEAR ran before the refusal.
+        self.assertEqual(box.error, 'box_extrude_err')
         self.assertEqual(resumed, [])
         self.assertFalse(any(opcode == 0x10 for _, opcode, _ in fixture.native_events))
         fixture.script_errors.clear()  # The deliberate command refusal above.
 
-        fixture.material = 0x0B  # C is absent in the live MATERIAL mask.
         fixture.native_events.clear()
-        fixture.command('BOX_TNN_RETRY_PROCESS')
+        with self.assertRaisesRegex(CommandError, 'T1C is empty'):
+            fixture.command('BOX_TNN_RETRY_PROCESS')
         self.assertIn((None, 0x08, b'\x00'), fixture.native_events)
         self.assertFalse(any(opcode == 0x10 for _, opcode, _ in fixture.native_events))
         self.assertEqual(resumed, [])
@@ -956,6 +1124,7 @@ class ActivePrintIntegrationTests(unittest.TestCase):
 
         fixture.material = 0x0F
         fixture.native_events.clear()
+        fixture.script_errors.clear()
         fixture.command('BOX_TNN_RETRY_PROCESS')
         self.assertEqual(fixture.script_errors, [])
         self.assertEqual(resumed, [(stopped_at, 'T1C', True)])
@@ -973,11 +1142,13 @@ class ActivePrintIntegrationTests(unittest.TestCase):
             return result
 
         fixture.box.material_change_flush = lose_head_after_flush
-        fixture.command('BOX_TNN_RETRY_PROCESS')
+        with self.assertRaisesRegex(CommandError, 'head-sensor confirmation'):
+            fixture.command('BOX_TNN_RETRY_PROCESS')
         self.assertIn((None, 0x10, b'\x04\x06\x00'), fixture.native_events)
         self.assertFalse(fixture.lifecycle.head_present())
         self.assertEqual(fixture.box.print_stats.state, 'paused')
         self.assertEqual(resumed, [])
+        fixture.material = 0x0B
         with self.assertRaises(CommandError):
             fixture.dispatch('RESUME')
         self.assertEqual(resumed, [])
@@ -999,12 +1170,8 @@ class ActivePrintIntegrationTests(unittest.TestCase):
                 else:
                     sd.file_position += 1
                 before = list(fixture.printer.position), len(fixture.moves)
-                if change == 'file':
+                with self.assertRaises(CommandError):
                     fixture.command('BOX_TNN_RETRY_PROCESS')
-                    fixture.command('BOX_TNN_RETRY_PROCESS')
-                else:
-                    with self.assertRaises(CommandError):
-                        fixture.command('BOX_TNN_RETRY_PROCESS')
                 self.assertEqual(fixture.native_events, [])
                 self.assertEqual((fixture.printer.position, len(fixture.moves)), before)
                 self.assertEqual(box.print_stats.state, 'paused')

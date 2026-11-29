@@ -1054,6 +1054,7 @@ class Box:
                     source = self.box_state.Tnn_content.get(self.last_cmd)
                     addresses = (address, source["addr"]) if source is not None else (address,)
                     self.mechanics_guard(*addresses, unknown_source=source is None)
+                self.recovery.begin_print()
                 return
             return self.print_trial.start_guard(gcmd)
         except (OSError, ValueError, RuntimeError, AttributeError, KeyError) as error:

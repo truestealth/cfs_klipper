@@ -118,11 +118,16 @@ The implemented host policies are:
 ## Runout, recovery and resume
 
 A failed tool change from virtual SD keeps the target, open file and continuation
-position across `BOX_ERROR_CLEAR`. After inserting filament, press **Retry** to
-check the selected slot and run the existing load and purge phases.
-Retry checks that the expected physical slot is active and the real head sensor
-detects filament immediately before `RESUME` and again in `BOX_RESUME_EXTRUDE`.
-Missing context or a failed phase leaves the job paused.
+position across `BOX_ERROR_CLEAR`. In normal mode, **Resume** and **Retry** use
+the same recovery path. A successful manual purge through the Box command can
+confirm an already loaded target. The recovery checks the expected slot, real
+head sensor, temperature and saved pause position before virtual SD restarts.
+It prepares clearance using the current position and restores the saved
+position through Klipper. Missing context or a failed phase leaves the job paused.
+
+If the first tool fails during the reference `START_PRINT`, recovery defers
+the startup purge and acceleration setting. It runs those steps after returning
+to the pause position and before virtual SD reads the next line.
 
 Ending-material drain, candidate selection, deferred refill, macro replay and
 power-loss hint restoration have PC checks. Refill decisions require fresh

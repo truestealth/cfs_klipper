@@ -210,5 +210,166 @@ class PrintingIntegrationTests(unittest.TestCase):
         self.assertFalse(any("SET_FILAMENT_SENSOR" in command for command in self.fixture.gcode.scripts))
 
 
+class StartupCheckpointTests(unittest.TestCase):
+    phase = "  BOX_START_PRINT_EXTRUDE_MATERIAL START_PRINT=5 ; first tool\n"
+    tail = ("\n_USER_INITIAL_PURGE EXTRUDER_TEMP=215.0 BED_TEMP=65.0\n"
+            "SET_VELOCITY_LIMIT ACCEL=12000\n")
+
+    def setUp(self):
+        self.contexts, self.scripts, self.delegated = [], [], []
+        self.owner = object()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        prefix = b"; model.gcode\r\n"
+        start = b" START_PRINT INITIAL_TOOL=2 ; a comment with T2\r\n"
+        path = Path(folder.name) / "model.gcode"
+        path.write_bytes(prefix + start + b"M83\nT2\n")
+        job = path.open("r", encoding="utf-8", newline="")
+        self.addCleanup(job.close)
+        self.sd = SimpleNamespace(cmd_from_sd=True, work_handler_dispatch=self.owner, current_file=job,
+                                  file_position=len(prefix), next_file_position=len(prefix + start),
+                                  must_pause_work=False)
+        self.script = "WAIT_TEMP_END\n" + self.phase + self.tail
+        outer = self
+
+        class Template:
+            def run_gcode_from_command(self, context=None):
+                outer.delegated.append(context)
+                outer.scripts.append(self.render(context))
+
+            def render(self, context):
+                outer.contexts.append(context)
+                return outer.script
+
+        self.template = Template()
+        self.box = SimpleNamespace(
+            virtual_sdcard=self.sd, print_stats=SimpleNamespace(state="printing"),
+            lifecycle=SimpleNamespace(current_dispatch=lambda: self.owner,
+                                      _report_guard=lambda **kw: lambda: None),
+            recovery=SimpleNamespace(paused_tool=None),
+            _printer=SimpleNamespace(lookup_object=lambda name, default: SimpleNamespace(template=self.template)),
+            gcode=SimpleNamespace(run_script_from_command=self.scripts.append, error=ValueError))
+        self.printing = Printing(self.box)
+        self.printing.bind_start_checkpoint()
+        self.addCleanup(self.printing.unbind_start_checkpoint)
+
+    def pause_in_prefix(self, script):
+        self.scripts.append(script)
+        if script.startswith(self.phase.rstrip("\n")):
+            self.sd.must_pause_work = True
+            self.box.recovery.paused_tool = SimpleNamespace(job=self.sd.current_file,
+                position=self.sd.next_file_position, startup_tail=None, startup_blocked=False)
+
+    def test_first_tool_pause_defers_only_captured_tail(self):
+        self.box.gcode.run_script_from_command = self.pause_in_prefix
+        original_cursor = self.sd.current_file.tell()
+        context = {"params": {"INITIAL_TOOL": "2"}}
+        self.template.run_gcode_from_command(context)
+        self.assertEqual(self.contexts, [context])
+        self.assertEqual(self.scripts, ["WAIT_TEMP_END", self.phase.rstrip("\n")])
+        self.assertEqual(self.box.recovery.paused_tool.startup_tail, self.tail)
+        self.assertFalse(self.box.recovery.paused_tool.startup_blocked)
+        self.assertEqual(self.sd.current_file.tell(), original_cursor)
+
+    def test_success_keeps_original_order_and_no_marker_runs_once(self):
+        self.template.run_gcode_from_command({})
+        self.assertEqual("\n".join(self.scripts), self.script)
+        self.script = "; BOX_START_PRINT_EXTRUDE_MATERIAL\nWAIT_TEMP_END\n"
+        self.scripts.clear()
+        self.template.run_gcode_from_command({})
+        self.assertEqual(self.scripts, [self.script])
+        self.assertEqual(len(self.contexts), 2)
+
+    def test_duplicate_or_malformed_marker_rejected_before_effects(self):
+        for phase in (self.phase + self.phase, "BOX_START_PRINT_EXTRUDE_MATERIAL G28\n"):
+            self.script = "WAIT_TEMP_END\n" + phase
+            with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, "standalone"):
+                self.template.run_gcode_from_command({})
+        self.assertEqual(self.scripts, [])
+
+    def test_empty_or_unsupported_tail_is_never_dispatched_on_pause(self):
+        self.box.gcode.run_script_from_command = self.pause_in_prefix
+        for tail, expected in (("", ""), ("G28", None),
+                               ("SET_VELOCITY_LIMIT ACCEL=8000\n" + self.tail, None)):
+            self.script = self.phase + tail
+            with self.subTest(tail=tail):
+                self.sd.must_pause_work = False
+                self.template.run_gcode_from_command({})
+                pending = self.box.recovery.paused_tool
+                self.assertEqual(pending.startup_tail, expected)
+                self.assertIs(pending.startup_blocked, expected is None)
+        self.assertEqual(self.scripts, [self.phase.rstrip("\n")] * 3)
+
+    def test_no_matching_recovery_stops_the_worker_without_running_tail(self):
+        def pause(script):
+            self.pause_in_prefix(script)
+            if self.box.recovery.paused_tool is not None:
+                self.box.recovery.paused_tool.position += 1
+        self.box.gcode.run_script_from_command = pause
+        with self.assertRaisesRegex(ValueError, "paused before completing"):
+            self.template.run_gcode_from_command({})
+        self.assertEqual(self.scripts, ["WAIT_TEMP_END", self.phase.rstrip("\n")])
+        self.assertIsNone(self.box.recovery.paused_tool.startup_tail)
+
+    def test_non_sd_and_wrong_worker_delegate_original(self):
+        context = {}
+        self.sd.cmd_from_sd = False
+        self.template.run_gcode_from_command(context)
+        self.sd.cmd_from_sd = True
+        self.sd.work_handler_dispatch = object()
+        self.template.run_gcode_from_command(context)
+        self.assertEqual(self.delegated, [context] * 2)
+        self.assertEqual(self.scripts, [self.script] * 2)
+
+    def test_unverified_nested_start_fails_closed_if_cfs_marker_present(self):
+        self.sd.file_position, self.sd.next_file_position = self.sd.next_file_position, self.sd.next_file_position + 4
+        with self.assertRaisesRegex(ValueError, "top-level SD"):
+            self.template.run_gcode_from_command({})
+        self.assertEqual(self.scripts, [])
+        self.script = "WAIT_TEMP_END"
+        self.template.run_gcode_from_command({})
+        self.assertEqual(self.scripts, [self.script])
+
+    def test_unreadable_sd_command_cannot_execute_start_effects(self):
+        with patch("cfs.printing.open", side_effect=OSError("file replaced"), create=True):
+            with self.assertRaisesRegex(ValueError, "top-level SD"):
+                self.template.run_gcode_from_command({})
+        self.assertEqual(self.scripts, [])
+
+    def test_prefix_pause_skips_the_first_tool(self):
+        def pause(script):
+            self.scripts.append(script)
+            self.sd.must_pause_work = True
+        self.box.gcode.run_script_from_command = pause
+        with self.assertRaisesRegex(ValueError, "paused before beginning"):
+            self.template.run_gcode_from_command({})
+        self.assertEqual(self.scripts, ["WAIT_TEMP_END"])
+
+    def test_guard_failure_is_a_gcode_error_and_skips_the_first_tool(self):
+        def fail_after_prefix():
+            if self.scripts:
+                raise RuntimeError("lifecycle stopped")
+        self.box.lifecycle._report_guard = lambda **kw: fail_after_prefix
+        with self.assertRaisesRegex(ValueError, "lifecycle stopped"):
+            self.template.run_gcode_from_command({})
+        self.assertEqual(self.scripts, ["WAIT_TEMP_END"])
+
+    def test_bind_is_idempotent_and_unbind_preserves_other_hooks(self):
+        hooked = self.template.run_gcode_from_command
+        self.printing.bind_start_checkpoint()
+        self.assertIs(self.template.run_gcode_from_command, hooked)
+        self.printing.unbind_start_checkpoint()
+        self.assertNotIn("run_gcode_from_command", vars(self.template))
+        alternate = self.scripts.append
+        self.template.run_gcode_from_command = alternate
+        self.printing.bind_start_checkpoint()
+        self.printing.unbind_start_checkpoint()
+        self.assertIs(self.template.run_gcode_from_command, alternate)
+        self.printing.bind_start_checkpoint()
+        self.template.run_gcode_from_command = self.fail
+        self.printing.unbind_start_checkpoint()
+        self.assertEqual(self.template.run_gcode_from_command, self.fail)
+
+
 if __name__ == "__main__":
     unittest.main()

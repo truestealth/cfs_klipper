@@ -173,8 +173,11 @@ class ModelTemplate:
     def raise_error(message):
         raise RuntimeError(message)
 
+    def render(self, context):
+        return self.template.render(context)
+
     def run_gcode_from_command(self, context):
-        self.host.gcode.run_script_from_command(self.template.render(context))
+        self.host.gcode.run_script_from_command(self.render(context))
 
 
 class ModelPrinterGCodeMacro:

@@ -207,6 +207,7 @@ class Extrusion:
         trial = getattr(box, "material_trial", None)
         if trial is not None and trial.owns_phase("LOAD", "BOX_MATERIAL_FLUSH"):
             trial._bounded_profile()
+        target = getattr(box, "last_cmd", None)
         result = box.Tn_Extrude(length, velocity, temp, percent, tnn=None, error_report=True)
         guard()
         if (result is False and trial is not None
@@ -220,6 +221,10 @@ class Extrusion:
         box.gcode.run_script_from_command("G91\n G0 E-5 F600\n M400")
         guard()
         box.gcode_move.absolute_coord = old_mode
+        recovery = getattr(box, "recovery", None)
+        if (recovery is not None and result is True and length > 0 and percent
+                and all(value > 0 for value in percent)):
+            recovery.note_manual_purge(target)
 
     def Tn_Extrude(self, extrude, velocity, temp, percent=None, tnn=None,
                    error_report=True):
